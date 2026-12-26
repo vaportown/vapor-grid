@@ -14,6 +14,23 @@ Each job runs on one machine. Grid returns the output and exit status to the ter
 
 [How Grid chooses a Mac](https://vapor.town/grid) · [Setup and troubleshooting](https://vapor.town/docs/grid) · [Vapor documentation](https://vapor.town/docs)
 
+If `vapor --help` lists `grid`, `vapor grid status` and `vapor grid run -- cargo test` use the same executable on your path. Grid also works on its own.
+
+## Ask your agent
+
+```text
+Check this Mac for Apple silicon, Git, and Homebrew Python 3.12
+or later. Use https://github.com/vaportown/vapor-grid for setup.
+Reuse a working vapor-grid. If a prerequisite is missing or a
+file would be replaced, stop and tell me what you found.
+Ask before installing. Run vapor-grid hosts. In a temporary
+folder, run this command once.
+VAPOR_GRID_MAX_WAIT=10 vapor-grid run -- /bin/echo ready
+If it exits 75, check vapor-grid status and stop.
+Show me the executable path and output. Leave shell settings,
+SSH, remote hosts, and other build queues alone.
+```
+
 ## Install from source
 
 Use Git and Homebrew Python 3.12 or later on an Apple silicon Mac. The launcher uses `/opt/homebrew/bin/python3`. Grid works without Vapor or a background service.
