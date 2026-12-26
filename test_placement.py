@@ -247,7 +247,8 @@ import grid
 grid.placement.command=lambda host: [sys.executable,'-ISBu','-c',sys.argv[2],sys.argv[1]]
 if os.environ['CASE']!='compile': grid.placement.worker.versions=lambda tool:['fixture']
 grid.POLL=.04
-try: sys.exit(grid.main(['_wrap','cargo','/opt/homebrew/bin/cargo','--',*sys.argv[3:]]))
+tool=sys.argv[3]
+try: sys.exit(grid.main(['_wrap',tool,grid.placement.worker.TOOLS[tool],'--',*sys.argv[4:]]))
 except KeyboardInterrupt: sys.exit(130)
 """
 
@@ -292,9 +293,9 @@ class Handoff(unittest.TestCase):
             ["/usr/bin/git", *argv], cwd=self.repo, env=self.env, check=True, timeout=10
         )
 
-    def start(self, case, *args, limit=8, **kw):
+    def start(self, case, *args, tool="cargo", limit=8, **kw):
         proc = subprocess.Popen(
-            [sys.executable, "-ISBu", "-c", CLIENT, str(HERE), WORKER, *args],
+            [sys.executable, "-ISBu", "-c", CLIENT, str(HERE), WORKER, tool, *args],
             cwd=self.repo,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -310,8 +311,8 @@ class Handoff(unittest.TestCase):
         self.addCleanup(cleanup)
         return proc
 
-    def finish(self, proc, expected):
-        out, err = proc.communicate(timeout=45)
+    def finish(self, proc, expected, timeout=45):
+        out, err = proc.communicate(timeout=timeout)
         self.assertEqual(proc.returncode, expected, (out, err))
         return out, err
 
@@ -396,6 +397,43 @@ class Handoff(unittest.TestCase):
         self.assertIn("starting on the remote Mac", err)
         self.assertIn("1 passed", out)
         self.assertFalse((self.repo / "target").exists())
+
+    @unittest.skipUnless(Path("/usr/bin/swift").exists(), "requires Swift")
+    def test_swift_package_runs_in_worker_and_cleans_up(self):
+        self.config.write_text(
+            json.dumps(dict(host="builder", projects={str(self.repo): ["swift"]}))
+        )
+        (self.repo / "Package.swift").write_text(
+            """// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(name: "Example", targets: [
+    .target(name: "Example"),
+    .testTarget(name: "ExampleTests", dependencies: ["Example"])
+])
+"""
+        )
+        sources = self.repo / "Sources/Example"
+        tests = self.repo / "Tests/ExampleTests"
+        sources.mkdir(parents=True)
+        tests.mkdir(parents=True)
+        (sources / "Twice.swift").write_text(
+            "public func twice(_ n: Int) -> Int { n * 2 }\n"
+        )
+        (tests / "TwiceTests.swift").write_text(
+            """import XCTest
+import Example
+final class TwiceTests: XCTestCase {
+    func testTwice() { XCTAssertEqual(twice(21), 42) }
+}
+"""
+        )
+        self.git("add", "Package.swift", "Sources", "Tests")
+        proc = self.start("compile", "test", "-j", "1", tool="swift", limit=30)
+        out, err = self.finish(proc, 0, timeout=180)
+        self.assertIn("starting on the remote Mac", err)
+        self.assertIn("testTwice", out + err)
+        self.assertFalse((self.repo / ".build").exists())
+        self.assertEqual(list((self.home / "tmp").glob("vapor-grid-*")), [])
 
     def test_no_retry_after_lost_receipt(self):
         self.finish(self.start("lost", "test"), 255)

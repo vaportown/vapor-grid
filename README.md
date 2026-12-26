@@ -132,7 +132,7 @@ If no slot opens within 900 seconds by default, Grid reports that the job did no
 
 ## Verify the queue
 
-From the repository root on macOS, run the tests with synthetic checkouts and disposable homes. The worker tests use local pipes in place of SSH. The compile test requires Homebrew Rust.
+From the repository root on macOS, run the tests with synthetic checkouts and disposable homes. The worker tests use local pipes in place of SSH. To compile both sample packages, install Homebrew Rust and the Xcode command line tools with Swift 5.9 or later.
 
 ```sh
 python3 -ISB -m unittest discover -v
