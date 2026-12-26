@@ -356,5 +356,37 @@ class Order(unittest.TestCase):
         z.wait()
 
 
+class Grouping(unittest.TestCase):
+    def test_cargo_test_filter_cannot_change_output_grouping(self):
+        normal = grid.describe("cargo", ["test"])
+        for words in (
+            ["install"],
+            ["--", "install"],
+            ["bench"],
+            ["check"],
+            ["--", "--release"],
+        ):
+            self.assertEqual(grid.describe("cargo", ["test", *words]), normal)
+        self.assertIsNone(
+            grid.describe("cargo", ["+stable", "--color", "always", "install", "a"])[1]
+        )
+        self.assertIn(":release", grid.describe("cargo", ["bench"])[1])
+
+    def test_swift_subfolder_has_the_same_scratch_directory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            (root / "Package.swift").touch()
+            child = root / "Sources/Test"
+            child.mkdir(parents=True)
+            with mock.patch("os.getcwd", return_value=str(root)):
+                expected = grid.describe("swift", ["test"])[1]
+            with mock.patch("os.getcwd", return_value=str(child)):
+                self.assertEqual(grid.describe("swift", ["test"])[1], expected)
+                self.assertNotEqual(
+                    grid.describe("swift", ["test", "--scratch-path", "scratch"])[1],
+                    expected,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

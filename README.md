@@ -55,7 +55,7 @@ vapor-grid run --lane demo -- echo ready
 
 Use `vapor-grid jobs` in a third terminal to see which process is waiting. Press Ctrl+C in the waiting terminal to cancel that request. Run the second command again after the first one exits.
 
-Grid estimates how much memory Cargo and Swift need from their job counts. For other commands it reserves 2 GB by default. Use `--mem 6` before the separator to reserve 6 GB instead. This estimate controls admission. The operating system controls memory use.
+Grid estimates how much memory Cargo and Swift need from their job counts. It reserves 6 GB for `xcodebuild` and 2 GB for other commands by default. Use `--mem 6` before the separator to reserve 6 GB instead. This estimate controls admission. The operating system controls memory use.
 
 By default, builds that share a Cargo target and profile or Swift scratch folder take turns. A named lane replaces that grouping. Use the same lane for commands that share outputs. A single oversized job can run alone if the Mac has capacity.
 

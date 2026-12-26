@@ -230,11 +230,22 @@ def cargo_root(start):
         d = os.path.dirname(d)
 
 
+def cargo_action(args):
+    words = iter(args)
+    for word in words:
+        if word in ("--config", "--color", "-C", "-Z", "--manifest-path"):
+            next(words, None)
+        elif not word.startswith(("-", "+")):
+            return word
+    return None
+
+
 def describe(tool, args):
     """Return (memory in GB, exclusive folder key, label) for a wrapped tool."""
     cwd = os.getcwd()
     if tool == "cargo":
-        light = any(a in ("check", "c", "clippy") for a in args[:4])
+        action = cargo_action(args)
+        light = action in ("check", "c", "clippy")
         mem = min(6.0, 1.5 + 0.75 * jobs_of(args, "CARGO_BUILD_JOBS")) * (
             0.6 if light else 1
         )
@@ -249,19 +260,25 @@ def describe(tool, args):
         )
         cut = args[: args.index("--")] if "--" in args else args
         prof = opt(args, "--profile") or (
-            "release" if {"--release", "-r", "bench", "install"} & set(cut) else "dev"
+            "release"
+            if action in ("bench", "install") or {"--release", "-r"} & set(cut)
+            else "dev"
         )
         prof = {"test": "dev", "debug": "dev", "bench": "release"}.get(prof, prof)
         # `cargo install` builds in its own temporary folder.
         key = (
             None
-            if "install" in args[:3]
+            if action == "install"
             else "cargo:" + os.path.realpath(target) + ":" + prof
         )
         return round(mem, 1), key, f"cargo in {root}"
     if tool == "swift":
         mem = min(6.0, 1.5 + 0.75 * jobs_of(args))
-        pkg = os.path.realpath(opt(args, "--package-path") or cwd)
+        start = Path(opt(args, "--package-path") or cwd).resolve()
+        pkg = next(
+            (p for p in (start, *start.parents) if (p / "Package.swift").is_file()),
+            start,
+        )
         build = opt(args, "--scratch-path", "--build-path") or os.path.join(
             pkg, ".build"
         )
@@ -561,7 +578,7 @@ vapor-grid files cargo|swift       Preview the source list without connecting
 vapor-grid run [--mem GB] [--lane NAME] [--verify-only] -- COMMAND
 
 Choose a lane to run jobs one at a time. Grid estimates memory for Cargo and
-Swift and reserves 2 GB for other commands. A timeout returns 75.
+Swift, reserves 6 GB for xcodebuild, and uses 2 GB for other commands. A timeout returns 75.
 Remote checks require a trusted checkout and host in ~/.config/vapor-grid/remote.json.
 Use --verify-only to allow disposable cargo build or swift build output.
 Set VAPOR_GRID_LOCAL=1 to require local execution.
