@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 # The shims run Python in isolated mode. Import only from this installation.
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -567,6 +568,16 @@ Set VAPOR_GRID_LOCAL=1 to require local execution.
 https://vapor.town/docs/grid"""
 
 
+def standard_tool(tool):
+    """Only look through this installation's own wrapper."""
+    wrapper = Path(__file__).resolve().with_name("shim")
+    for folder in os.get_exec_path():
+        exe = shutil.which(tool, path=folder or ".")
+        if exe and not os.path.samefile(exe, wrapper):
+            return exe == placement.worker.TOOLS[tool]
+    return False
+
+
 def main(a):
     if a[:1] == ["files"] and len(a) == 2 and a[1] in placement.worker.TOOLS:
         try:
@@ -614,8 +625,7 @@ def main(a):
         if a and a[0] and (mem is None or (math.isfinite(mem) and mem > 0)):
             candidate = (
                 (a[0], a[1:], verify)
-                if a[0] in placement.worker.TOOLS
-                and shutil.which(a[0]) == placement.worker.TOOLS[a[0]]
+                if a[0] in placement.worker.TOOLS and standard_tool(a[0])
                 else None
             )
 

@@ -43,6 +43,7 @@ class Shim(unittest.TestCase):
             PATH=f"{d}/shim:{d}/real:/usr/bin:/bin",
             OUT=self.out,
             VAPOR_GRID_PYTHON=sys.executable,
+            CARGO_BUILD_JOBS="8",
             VAPOR_GRID_STATE=f"{d}/state",
             VAPOR_GRID_SQUEEZE="0",
             VAPOR_GRID_POOL_GB="20",

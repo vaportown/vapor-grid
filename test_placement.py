@@ -440,3 +440,78 @@ class Handoff(unittest.TestCase):
         self.finish(self.start("exit", "test"), 17)
         self.assertEqual(len(self.marker.read_text().splitlines()), 2)
         self.assertEqual(list((self.home / "tmp").glob("vapor-grid-*")), [])
+
+
+class WorkerDisconnect(unittest.TestCase):
+    def test_disconnect_reaps_a_child_that_ignores_term(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            (root / "src").mkdir()
+            child = root / "child"
+            fixture = """
+import os, signal, sys, time
+if not os.fork():
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    with open(sys.argv[1], "w") as f:
+        print(os.getpid(), file=f)
+time.sleep(15)
+"""
+            script = """
+from pathlib import Path
+import sys
+sys.path.insert(0,sys.argv[1])
+import worker
+worker.TOOLS["fixture"]=sys.executable
+sys.exit(worker.execute({"cwd":".","tool":"fixture","args":["-ISB","-c",sys.argv[3],sys.argv[4]]},Path(sys.argv[2])))
+"""
+            with subprocess.Popen(
+                [
+                    sys.executable,
+                    "-ISB",
+                    "-c",
+                    script,
+                    str(HERE),
+                    str(root),
+                    fixture,
+                    str(child),
+                ],
+                stdin=subprocess.PIPE,
+            ) as proc:
+                end = time.monotonic() + 5
+                while (
+                    not child.exists() or not child.read_text()
+                ) and time.monotonic() < end:
+                    time.sleep(0.02)
+                proc.stdin.close()
+                self.assertEqual(proc.wait(8), 130)
+                pid = int(child.read_text())
+                try:
+                    end = time.monotonic() + 1
+                    while b.started(pid) is not None and time.monotonic() < end:
+                        time.sleep(0.02)
+                    self.assertIsNone(b.started(pid))
+                finally:
+                    if b.started(pid) is not None:
+                        os.kill(pid, signal.SIGKILL)
+
+    def test_explicit_run_looks_through_our_wrapper_only(self):
+        import grid
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tool = Path(tmp) / "cargo"
+            tool.touch(mode=0o755)
+            with (
+                mock.patch.dict(w.TOOLS, cargo=str(tool)),
+                mock.patch.object(grid, "queue") as queue,
+            ):
+                with mock.patch.dict(os.environ, PATH=f"{HERE}/shims:{tmp}"):
+                    grid.main(["run", "--verify-only", "--", "cargo", "build"])
+                    self.assertEqual(
+                        queue.call_args.args[2], ("cargo", ["build"], True)
+                    )
+                other = Path(tmp) / "other"
+                other.mkdir()
+                (other / "cargo").touch(mode=0o755)
+                with mock.patch.dict(os.environ, PATH=f"{HERE}/shims:{other}:{tmp}"):
+                    grid.main(["run", "--", "cargo", "test"])
+                    self.assertIsNone(queue.call_args.args[2])

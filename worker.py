@@ -156,15 +156,27 @@ def execute(plan, folder):
                 return 130
         return proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
     finally:
-        if proc.poll() is None:
+        if proc.returncode is None:
+            # Keep the slot until the whole process group stops. A compiler may
+            # ignore TERM even after its parent exits and closes its pipes.
+            previous = {
+                sig: signal.signal(sig, signal.SIG_IGN)
+                for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)
+            }
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
+                until = time.monotonic() + 1
+                while time.monotonic() < until:
+                    proc.poll()
+                    os.killpg(proc.pid, 0)
+                    time.sleep(0.025)
                 os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait()
             except ProcessLookupError:
                 pass
+            finally:
+                proc.wait()
+                for sig, action in previous.items():
+                    signal.signal(sig, action)
 
 
 def remote():
