@@ -1,0 +1,52 @@
+#!/bin/sh
+# vapor-grid wrapper for cargo, swift, swiftc, xcrun, and xcodebuild. Light commands go straight
+# to the real tool. Remove the shims directory from PATH to stop wrapping builds.
+tool=${0##*/}; real=
+oldifs=$IFS; IFS=:; set -f
+for d in $PATH; do
+  if [ -x "$d/$tool" ] && [ ! -d "$d/$tool" ] && ! [ "$d/$tool" -ef "$0" ]; then real=$d/$tool; break; fi
+done
+IFS=$oldifs; set +f
+[ -n "$real" ] || for d in /opt/homebrew/bin "$HOME/.cargo/bin" /usr/bin; do
+  [ -x "$d/$tool" ] && real=$d/$tool && break
+done
+[ -n "$real" ] || { echo "$tool: command not found" >&2; exit 127; }
+
+py=${VAPOR_GRID_PYTHON:-/opt/homebrew/bin/python3}; q=$HOME/.local/share/vapor-grid/grid.py
+if [ "$VAPOR_GRID" = 0 ] || [ ! -x "$py" ] || [ ! -r "$q" ]; then exec "$real" "$@"; fi
+if [ -n "$VAPOR_GRID_HELD" ] && kill -0 "$VAPOR_GRID_HELD" 2>/dev/null; then exec "$real" "$@"; fi
+
+heavy= skip=
+case $tool in
+cargo)
+  for a in "$@"; do
+    if [ -n "$skip" ]; then skip=; continue; fi
+    case $a in
+      --config|--color|-C|-Z|--manifest-path) skip=1 ;;
+      +*|-*) ;;
+      build|b|check|c|clippy|test|t|bench|doc|d|rustc|rustdoc|install|nextest|kani|llvm-cov|fix) heavy=1; break ;;
+      *) break ;;
+    esac
+  done ;;
+swift) case $1 in build|test) heavy=1 ;; esac ;;
+swiftc) [ $# -gt 1 ] && heavy=1 ;;
+xcodebuild) heavy=1 ;;
+xcrun)
+  case $1 in
+    swift) case $2 in build|test) heavy=swift ;; esac ;;
+    xcodebuild) heavy=xcodebuild ;;
+  esac ;;
+esac
+if [ -n "$heavy" ]; then
+  for a in "$@"; do
+    case $a in
+      --) break ;;
+      -h|--help|-help|--version|-version|-V|--show-bin-path|-print-target-info|--print-target-info) heavy=; break ;;
+      -list|-showBuildSettings|-showdestinations|-showsdks|-showBuildTimingSummaryOnly|-showTestPlans|-find|-sdkroot|-checkFirstLaunchStatus|-usage)
+        if [ "$tool" = xcodebuild ] || [ "$heavy" = xcodebuild ]; then heavy=; break; fi ;;
+    esac
+  done
+fi
+[ -n "$heavy" ] || exec "$real" "$@"
+if [ "$tool" = xcrun ]; then shift; exec "$py" -I -S -B "$q" _wrap "$heavy" "$real" "$heavy" -- "$@"; fi
+exec "$py" -I -S -B "$q" _wrap "$tool" "$real" -- "$@"
