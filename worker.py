@@ -1,6 +1,5 @@
 """One SSH session holds the remote reservation through cleanup. No daemon."""
 
-import fcntl
 import io
 import json
 import math
@@ -180,6 +179,8 @@ def execute(plan, folder):
 
 
 def remote():
+    import fcntl
+
     os.umask(0o077)
     for sig in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, interrupted)

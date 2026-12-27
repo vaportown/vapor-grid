@@ -1,0 +1,20 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vapor-grid"
+version = "2026.12.27.1"
+description = "Queue terminal commands and run named checks on trusted computers"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+
+[project.scripts]
+vapor-grid = "vapor_grid.grid:entrypoint"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["grid.py", "checks.py", "native.py", "placement.py", "worker.py"]
+
+[tool.hatch.build.targets.wheel.sources]
+"" = "vapor_grid"
