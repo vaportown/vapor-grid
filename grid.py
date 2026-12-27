@@ -1,16 +1,14 @@
 #!/opt/homebrew/bin/python3 -ISB
-"""vapor-grid: a memory-aware queue for heavy jobs on this Mac.
+"""vapor-grid: a memory-aware queue for commands across terminals.
 
-A job reserves an estimated amount of memory, waits until it fits, and then
-becomes the real command (same pid, terminal, signals, and exit code). A
-reservation belongs to that pid, so it disappears when the process dies.
+Each command waits for its estimated memory to fit and keeps its terminal.
+A reservation follows the process until it exits, including after a crash.
 If a job is blocked at its deadline, it returns EX_TEMPFAIL without launching.
 """
 
 import contextlib
 import ctypes
 import errno
-import fcntl
 import json
 import math
 import os
@@ -22,13 +20,19 @@ import time
 from pathlib import Path
 
 # The shims run Python in isolated mode. Import only from this installation.
-sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import placement
+if __package__:
+    from . import checks, native, placement
+else:
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    import checks
+    import native
+    import placement
 
 HOME = os.path.expanduser("~")
 CONFIG = os.path.join(HOME, ".config/vapor-grid")
-# In /private/tmp so that sandboxed agents can share the queue.
-STATE = os.environ.get("VAPOR_GRID_STATE") or f"/private/tmp/vapor-grid-{os.getuid()}"
+STATE = os.environ.get("VAPOR_GRID_STATE") or native.state_directory()
+TEMPFAIL = 75
+SOFT, HARD = (0.25, 0.40) if native.MAC else (0.80, 0.90)
 POLL, NOTE_EVERY, BACKFILL = 1.5, 60, 180
 
 
@@ -67,6 +71,8 @@ def squeeze():
     memory pressure while thrashing, so its own pressure level is not used."""
     if os.environ.get("VAPOR_GRID_SQUEEZE"):
         return float(os.environ["VAPOR_GRID_SQUEEZE"])
+    if not native.MAC:
+        return native.memory_used()
     ram = sysctl(b"hw.memsize")
     if not ram:
         return None
@@ -96,6 +102,8 @@ def backlog():
     if "VAPOR_GRID_LOAD" in os.environ:
         return float(os.environ["VAPOR_GRID_LOAD"])
     try:
+        if native.WINDOWS:
+            return native.windows_cpu()
         return min(os.getloadavg()[:2]) / (os.cpu_count() or 1)
     except OSError:
         return None
@@ -103,9 +111,9 @@ def backlog():
 
 def budget(q, load):
     full = config()["pool_gb"]
-    if q is None or load is None or q > 0.40 or load >= 2:
+    if q is None or load is None or q > HARD or load >= 2:
         return full * 0.3
-    if q > 0.25 or load >= 1:
+    if q > SOFT or load >= (0.95 if native.WINDOWS else 1):
         return full * 0.6
     return full
 
@@ -117,6 +125,8 @@ def pool_now():
 
 def started(pid):
     """Start time, 0 when it cannot be read, None when the process is gone."""
+    if not native.MAC:
+        return native.started(pid)
     try:
         os.kill(pid, 0)
     except OSError as e:
@@ -141,13 +151,12 @@ def alive(job):
 
 @contextlib.contextmanager
 def state():
-    os.makedirs(STATE, mode=0o700, exist_ok=True)
-    st = os.lstat(STATE)
-    if st.st_uid != os.getuid() or st.st_mode & 0o077 or os.path.islink(STATE):
-        raise PermissionError(f"{STATE} is not private to this user")
-    fd = os.open(os.path.join(STATE, "lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    native.private_directory(STATE)
+    fd = os.open(
+        os.path.join(STATE, "lock"), os.O_CREAT | os.O_RDWR | native.NOFOLLOW, 0o600
+    )
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        native.lock(fd)
         path = os.path.join(STATE, "state.json")
         try:
             with open(path) as f:
@@ -167,7 +176,7 @@ def state():
 
 
 def may_start(s, pid, pool, now):
-    """First come, first served. A job that fits may pass one that does not,
+    """A job that fits may pass one in another lane that does not,
     until the blocked job has waited BACKFILL seconds."""
     used = sum(j["mem"] for j in s["running"])
     busy = any(j.get("where") != "remote" for j in s["running"])
@@ -177,12 +186,13 @@ def may_start(s, pid, pool, now):
             if j["pid"] == pid:
                 return False
             continue
+        if j["key"]:
+            keys.add(j["key"])
         fits = not busy or used + j["mem"] <= pool
         if j["pid"] == pid:
             return fits
         if fits:
             used, busy = used + j["mem"], True
-            keys.add(j["key"])
         elif now - j["since"] > BACKFILL:
             return False
     return False
@@ -247,7 +257,9 @@ def cargo_target(args, cwd, root):
     if opt(args, "--config") is not None:
         # A command-line override can itself name another configuration file.
         return None
-    target = os.environ.get("CARGO_TARGET_DIR") or os.environ.get("CARGO_BUILD_TARGET_DIR")
+    target = os.environ.get("CARGO_TARGET_DIR") or os.environ.get(
+        "CARGO_BUILD_TARGET_DIR"
+    )
     if target:
         return cwd / target
 
@@ -283,7 +295,9 @@ def cargo_key(args, action, cwd, root):
         return None
     target = cargo_target(args, cwd, root)
     if target is None:
-        say("cannot resolve Cargo target directory. Use vapor-grid run --lane NAME -- cargo … for shared outputs.")
+        say(
+            "cannot resolve Cargo target directory. Use vapor-grid run --lane NAME -- cargo … for shared outputs."
+        )
         return None
     cut = args[: args.index("--")] if "--" in args else args
     profile = opt(args, "--profile") or (
@@ -353,7 +367,9 @@ def blocked(pressure, load):
         return "local capacity unknown"
     if load >= 2:
         return f"local load per core {load:.1f}"
-    if pressure > 0.40:
+    if pressure > HARD:
+        if not native.MAC:
+            return f"available memory {1 - pressure:.0%}"
         return f"compressed memory {pressure:.0%}"
     return None
 
@@ -375,11 +391,9 @@ def same_key(s, pid, key):
 def peer_slot():
     # A slow or blocked SSH connection must never hold the queue lock.
     path = os.path.join(STATE, "peer")
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | native.NOFOLLOW, 0o600)
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        if not native.lock(fd, wait=False):
             yield None
             return
         yield fd
@@ -403,7 +417,11 @@ def dispatch(target, job, began, deadline):
             s["running"].append(
                 {**job, "mem": 0, "where": "remote", "since": time.time()}
             )
-        say("starting on the remote Mac in a private source copy")
+        say(
+            f"starting check {target.name} on {target.host}"
+            if isinstance(target, checks.Check)
+            else "starting on the remote Mac in a private source copy"
+        )
         log(event="remote", over=False, waited=round(time.time() - began, 1), mem=0)
         return True
 
@@ -414,7 +432,12 @@ def dispatch(target, job, began, deadline):
         if len(last) == 2 and 0 <= time.time() - float(last[0]) < 25:
             return last[1]
         try:
-            reason = placement.attempt(target, deadline, commit)
+            attempt = (
+                checks.attempt
+                if isinstance(target, checks.Check)
+                else placement.attempt
+            )
+            reason = attempt(target, deadline, commit)
         except (ValueError, OSError, EOFError, subprocess.SubprocessError):
             reason = "unavailable"
         if reason in ("busy", "unavailable"):
@@ -424,7 +447,7 @@ def dispatch(target, job, began, deadline):
         return reason
 
 
-def wait_turn(mem, key, label, candidate=None):
+def wait_turn(mem, key, label, candidate=None, *, once=False):
     me, began = os.getpid(), time.time()
     job = {
         "pid": me,
@@ -438,6 +461,8 @@ def wait_turn(mem, key, label, candidate=None):
     limit, noted = config()["max_wait"], None
     if not math.isfinite(limit) or limit < 0 or not math.isfinite(mem) or mem <= 0:
         raise ValueError
+    if once:
+        limit = 0
     if label.startswith("swiftc "):  # often run under a short timeout
         limit = min(limit, 120)
     deadline = time.monotonic() + limit
@@ -482,14 +507,18 @@ def wait_turn(mem, key, label, candidate=None):
             return
         if ready and can_probe and not expired and time.monotonic() >= retry_at:
             try:
-                target = placement.project(*candidate)
+                target = (
+                    candidate
+                    if isinstance(candidate, checks.Check)
+                    else placement.project(*candidate)
+                )
             except (ValueError, OSError, subprocess.SubprocessError):
                 target = None
             ready = target is not None
             if ready:
                 peer = dispatch(target, job, began, deadline)
                 retry_at = time.monotonic() + (3 if peer == "reserved" else 25)
-                if peer in ("inputs", "toolchain"):
+                if peer in ("inputs", "toolchain", "changed"):
                     ready = False
                 if time.monotonic() >= deadline:
                     continue
@@ -517,15 +546,15 @@ def wait_turn(mem, key, label, candidate=None):
                 )
                 if peer == "unavailable":
                     say(
-                        "Check SSH access to the remote Mac and the caller's sandbox permissions."
+                        "Check SSH access to the remote host and the caller's sandbox permissions."
                     )
-                raise SystemExit(os.EX_TEMPFAIL)
+                raise SystemExit(TEMPFAIL)
             say(
                 f"waiting for a turn ({why}). Do not launch a second copy. See vapor-grid status."
             )
             if first and peer == "unavailable":
                 say(
-                    "Remote Mac unavailable. If the sandbox blocks SSH, use the normal approval path for this command."
+                    "Remote host unavailable. If the sandbox blocks SSH, use the normal approval path for this command."
                 )
             if first:
                 say(
@@ -534,15 +563,53 @@ def wait_turn(mem, key, label, candidate=None):
         time.sleep(min(POLL, max(0, deadline - time.monotonic())))
 
 
-def launch(cmd):
+def launch(cmd, reserved=False):
     try:
-        os.execvp(cmd[0], cmd)
+        if not native.WINDOWS:
+            os.execvp(cmd[0], cmd)
+        # Resolve npm.cmd and other PATHEXT launchers. Windows interprets
+        # batch files with cmd.exe even when shell=False.
+        exe = shutil.which(cmd[0])
+        if not exe:
+            say(f"cannot find {cmd[0]} on PATH")
+            return 127
+        cmd = [exe, *cmd[1:]]
+        if exe.lower().endswith((".cmd", ".bat")) and any(
+            re.search(r'[&|<>^%!\r\n"]', arg) for arg in cmd
+        ):
+            say("use a native executable for arguments with shell characters")
+            return 2
+        # Windows exec replaces the wrapper with a different PID. Transfer
+        # ownership under the queue lock, then wait for the exact exit code.
+        proc = None
+        try:
+            try:
+                with state() if reserved else contextlib.nullcontext() as s:
+                    proc = subprocess.Popen(cmd)
+                    if reserved:
+                        for job in s["running"]:
+                            if job["pid"] == os.getpid():
+                                job.update(pid=proc.pid, start=started(proc.pid))
+            except Exception:
+                if proc is None:
+                    raise
+                # A failed atomic replace leaves the wrapper's reservation in
+                # place. Keep the wrapper alive until the child has exited.
+                say("cannot transfer the reservation. Waiting for the command.")
+            return proc.wait()
+        except KeyboardInterrupt:
+            if proc is not None:
+                if proc.poll() is None:
+                    proc.terminate()
+                proc.wait()
+            return 130
     except OSError as e:
         say(f"cannot run {cmd[0]}: {e.strerror}")
         sys.exit(127 if e.errno == errno.ENOENT else 126)
 
 
 def queue(cmd, get, candidate=None):
+    reserved = False
     held = os.environ.get("VAPOR_GRID_HELD", "")
     if (
         not (held.isdigit() and started(int(held)) is not None)
@@ -550,21 +617,30 @@ def queue(cmd, get, candidate=None):
     ):
         try:
             wait_turn(*get(), candidate)
+            reserved = True
             os.environ["VAPOR_GRID_HELD"] = str(os.getpid())
         except Exception as e:
             say(
                 f"cannot confirm a reservation ({type(e).__name__}). Exit 75. Check vapor-grid status."
             )
-            raise SystemExit(os.EX_TEMPFAIL)
-    launch(cmd)
+            raise SystemExit(TEMPFAIL)
+    return launch(cmd, reserved)
 
 
 def hosts():
-    host, approved = placement.remote_config()
-    print("local   This Mac")
+    host, approved = placement.remote_config() if native.MAC else (None, {})
+    system = "This Mac" if native.MAC else "Windows" if native.WINDOWS else "Linux"
+    print(f"local   {system}")
+    entries = checks.configured()
+    peers = {item.host for item in entries.values() if item.host}
+    incoming = sorted(item.name for item in entries.values() if item.accept)
+    for name in incoming:
+        print(f"accept  {name} (incoming check)")
+    for peer in sorted(peers):
+        print(f"remote  {peer} (named checks)")
     if host:
         print(f"remote  {host} ({len(approved)} configured)")
-    else:
+    elif not peers and not incoming:
         print("Remote checks are off.")
 
 
@@ -581,6 +657,12 @@ def status(jobs_only=False):
         else f"{q:.0%} of RAM is holding compressed memory"
     )
     cpu = "load unknown" if load is None else f"sustained load per core {load:.2f}"
+    if not native.MAC:
+        compression = (
+            "available memory unknown" if q is None else f"{1 - q:.0%} of RAM available"
+        )
+    if native.WINDOWS:
+        cpu = "CPU use unknown" if load is None else f"CPU use {load:.0%}"
     print(
         f"{sum(j['mem'] for j in s['running']):g} of {pool:g} GB reserved, {compression}, {cpu}."
     )
@@ -604,20 +686,48 @@ def jobs(s):
             )
 
 
-HELP = """Queue builds on an Apple silicon Mac.
+HELP = """Queue commands across terminals on macOS, Linux, and Windows.
 
+vapor-grid run --lane web -- npm test
+vapor-grid run [--mem GB] [--lane NAME] [--verify-only] -- COMMAND
+vapor-grid check [NAME]            List saved checks or run one
 vapor-grid status                  Show capacity, hosts, and jobs
 vapor-grid hosts                   List configured hosts without connecting
 vapor-grid jobs                    List running and waiting jobs
-vapor-grid files cargo|swift       Preview the source list without connecting
-vapor-grid run [--mem GB] [--lane NAME] [--verify-only] -- COMMAND
+vapor-grid files cargo|swift       Preview a Mac source transfer
 
-Choose a lane to run jobs one at a time. Grid estimates memory for Cargo and
-Swift, reserves 6 GB for xcodebuild, and uses 2 GB for other commands. A timeout returns 75.
-Remote checks require a trusted checkout and host in ~/.config/vapor-grid/remote.json.
-Use --verify-only to allow disposable cargo build or swift build output.
-Set VAPOR_GRID_LOCAL=1 to require local execution.
+Jobs in one lane take turns. Grid reserves 2 GB by default, estimates Cargo
+and Swift jobs, and reserves 6 GB for xcodebuild. A queue timeout returns 75.
+Named checks use ~/.config/vapor-grid/checks.json. SSH needs approval on
+both computers and matching clean commits. Set VAPOR_GRID_LOCAL=1 to stay local.
+On a Mac, --verify-only allows disposable Cargo or Swift builds with remote.json.
 https://vapor.town/docs/grid"""
+
+
+def named(args):
+    try:
+        entries = checks.configured()
+    except (ValueError, OSError, RuntimeError, OverflowError):
+        say("cannot read checks.json. Check the fields and file permissions.")
+        return 2
+    if not args:
+        if not entries:
+            print("No saved checks. See https://vapor.town/docs/grid#checks")
+        for name in sorted(entries):
+            check = entries[name]
+            role = "accept incoming" if check.accept else (check.host or "local")
+            print(f"{name}  {check.mem:g} GB  lane {check.lane}  {role}")
+        return 0
+    if len(args) != 1 or args[0] not in entries:
+        say("choose a saved name from vapor-grid check")
+        return 2
+    check = entries[args[0]]
+    if not check.cwd.is_dir():
+        say("cannot find the working folder for this check")
+        return 2
+    os.chdir(check.cwd)
+    remote = check.host and os.environ.get("VAPOR_GRID_LOCAL") != "1"
+    return queue(check.command, check.reservation, check if remote else None)
 
 
 def standard_tool(tool):
@@ -625,12 +735,21 @@ def standard_tool(tool):
     wrapper = Path(__file__).resolve().with_name("shim")
     for folder in os.get_exec_path():
         exe = shutil.which(tool, path=folder or ".")
-        if exe and not os.path.samefile(exe, wrapper):
+        if exe and not (wrapper.exists() and os.path.samefile(exe, wrapper)):
             return exe == placement.worker.TOOLS[tool]
     return False
 
 
 def main(a):
+    if a[:1] == ["check"]:
+        return named(a[1:])
+    if a == ["_peer"]:
+        return checks.accept(wait_turn, launch)
+    if a[:1] == ["files"] and not native.MAC:
+        say(
+            "file transfer is available on macOS. For other systems, use vapor-grid check."
+        )
+        return 2
     if a[:1] == ["files"] and len(a) == 2 and a[1] in placement.worker.TOOLS:
         try:
             return placement.preview(a[1])
@@ -647,7 +766,8 @@ def main(a):
         candidate = (
             (tool, args, False)
             if (
-                tool in placement.worker.TOOLS
+                native.MAC
+                and tool in placement.worker.TOOLS
                 and a[2] in (placement.worker.TOOLS[tool], "/usr/bin/xcrun")
             )
             else None
@@ -677,12 +797,15 @@ def main(a):
         if a and a[0] and (mem is None or (math.isfinite(mem) and mem > 0)):
             candidate = (
                 (a[0], a[1:], verify)
-                if a[0] in placement.worker.TOOLS and standard_tool(a[0])
+                if native.MAC and a[0] in placement.worker.TOOLS and standard_tool(a[0])
                 else None
             )
 
             def reservation():
-                estimate, key, label = describe(os.path.basename(a[0]), a[1:], lane=lane)
+                tool = os.path.basename(a[0])
+                if native.WINDOWS:
+                    tool = tool.lower().removesuffix(".exe")
+                estimate, key, label = describe(tool, a[1:], lane=lane)
                 return mem or estimate, "lane:" + lane if lane else key, label
 
             return queue(a, reservation, candidate)
@@ -698,16 +821,29 @@ def main(a):
     return 0 if a[:1] in ([], ["--help"], ["-h"], ["help"]) else 2
 
 
-if __name__ == "__main__":
+def entrypoint():
     try:
-        if sys.platform != "darwin":
-            say("Vapor Grid requires macOS")
+        if sys.platform not in ("darwin", "linux", "win32"):
+            say("Vapor Grid supports macOS, Linux, and Windows")
             sys.exit(1)
         sys.exit(main(sys.argv[1:]))
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        EOFError,
+        RuntimeError,
+        subprocess.SubprocessError,
+    ):
         say(
             "cannot read configuration or queue. Check ~/.config/vapor-grid and the state directory."
         )
         sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(130)
+
+
+if __name__ == "__main__":
+    entrypoint()

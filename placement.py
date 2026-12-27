@@ -13,7 +13,10 @@ import time
 import zipfile
 from pathlib import Path
 
-import worker
+if __package__:
+    from . import worker
+else:
+    import worker
 
 HERE = Path(__file__).resolve().parent
 SSH = [
