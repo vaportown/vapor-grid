@@ -125,22 +125,58 @@ fn change<T>(edit: impl FnOnce(&mut State) -> T) -> Result<T> {
     Ok(value)
 }
 
+// Store exact keys on disk as before. A Cargo clean without a profile
+// claims every profile under its target, including custom profiles.
+#[derive(Default)]
+struct Reservations<'a> {
+    exact: std::collections::HashSet<&'a str>,
+    targets: std::collections::HashSet<&'a str>,
+    whole: std::collections::HashSet<&'a str>,
+}
+
+impl<'a> Reservations<'a> {
+    // Even a blocked waiter reserves its full scope against later jobs.
+    fn reserve(&mut self, job: &'a Job) -> bool {
+        let Some(key) = job.key.as_deref() else {
+            return true;
+        };
+        let free = self.exact.insert(key);
+        let Some((target, profile)) = key.strip_prefix("cargo:").and_then(|s| s.rsplit_once(':'))
+        else {
+            return free;
+        };
+        let unused = self.targets.insert(target);
+        if profile == "*" {
+            self.whole.insert(target);
+            unused
+        } else {
+            free && !self.whole.contains(target)
+        }
+    }
+}
+
 impl State {
+    fn running_reservations(&self) -> Reservations<'_> {
+        let mut reservations = Reservations::default();
+        for job in &self.running {
+            reservations.reserve(job);
+        }
+        reservations
+    }
+
     fn same_lane(&self, job: &Job) -> bool {
-        job.key.is_some()
-            && self
-                .running
-                .iter()
-                .chain(self.waiting.iter().take_while(|j| j.pid != job.pid))
-                .any(|j| j.key == job.key)
+        let mut reservations = self.running_reservations();
+        for earlier in self.waiting.iter().take_while(|j| j.pid != job.pid) {
+            reservations.reserve(earlier);
+        }
+        !reservations.reserve(job)
     }
     fn may_start(&self, pid: u32, pool: f64) -> bool {
         let mut used: f64 = self.running.iter().map(|j| j.mem).sum();
         let mut busy = self.running.iter().any(|j| !j.remote());
-        let mut keys: std::collections::HashSet<_> =
-            self.running.iter().filter_map(|j| j.key.as_ref()).collect();
+        let mut reservations = self.running_reservations();
         for j in &self.waiting {
-            if j.key.as_ref().is_some_and(|k| !keys.insert(k)) {
+            if !reservations.reserve(j) {
                 if j.pid == pid {
                     return false;
                 }
@@ -377,4 +413,63 @@ pub fn status(jobs_only: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cargo(args: &str, pid: u32, lane: Option<&str>) -> Job {
+        let argv = std::iter::once("cargo")
+            .chain(args.split_whitespace())
+            .map(String::from)
+            .collect::<Vec<_>>();
+        let mut job = crate::tools::describe(&argv, Some(1.0), lane.map(String::from)).unwrap();
+        job.pid = pid;
+        job
+    }
+
+    #[test]
+    fn clean_reserves_the_whole_target_unless_a_profile_is_requested() {
+        for (other, overlaps) in [
+            ("clean", true),
+            ("clean --release", true),
+            ("clean --profile bench", true),
+            ("test -r", true),
+            ("clean --profile dev", false),
+            ("build", false),
+            ("clean --target-dir different", false),
+        ] {
+            let release = cargo("build --release", 1, None);
+            let other = cargo(other, 2, None);
+            for (first, second) in [(&release, &other), (&other, &release)] {
+                for running in [false, true] {
+                    let mut state = State::default();
+                    if running {
+                        state.running.push(first.clone());
+                    } else {
+                        state.enqueue(first);
+                    }
+                    state.enqueue(second);
+                    assert_eq!(state.same_lane(second), overlaps, "{:?}", first.key);
+                    assert_eq!(state.may_start(second.pid, 16.), !overlaps);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blocked_clean_holds_its_place_across_profiles() {
+        let mut state = State::default();
+        state.running.push(cargo("build", 1, None));
+        state.enqueue(&cargo("clean", 2, None));
+        state.enqueue(&cargo("build --profile dist", 3, None));
+        state.enqueue(&cargo("clean", 4, Some("manual")));
+        assert!(!state.may_start(2, 16.));
+        assert!(!state.may_start(3, 16.));
+        assert!(state.may_start(4, 16.));
+        state.running.clear();
+        assert!(state.may_start(2, 16.));
+        assert!(!state.may_start(3, 16.));
+    }
 }

@@ -175,19 +175,42 @@ def state():
         os.close(fd)
 
 
+class Reservations:
+    def __init__(self, running):
+        self.exact = set()
+        self.targets = set()
+        self.whole = set()
+        for job in running:
+            self.reserve(job["key"])
+
+    def reserve(self, key):
+        """Return whether the lane was free. Blocked waiters also keep their place."""
+        if not key:
+            return True
+        free = key not in self.exact
+        self.exact.add(key)
+        if not key.startswith("cargo:"):
+            return free
+        target, _, profile = key.rpartition(":")
+        unused = target not in self.targets
+        self.targets.add(target)
+        if profile == "*":
+            self.whole.add(target)
+            return unused
+        return free and target not in self.whole
+
+
 def may_start(s, pid, pool, now):
     """A job that fits may pass one in another lane that does not,
     until the blocked job has waited BACKFILL seconds."""
     used = sum(j["mem"] for j in s["running"])
     busy = any(j.get("where") != "remote" for j in s["running"])
-    keys = {j["key"] for j in s["running"] if j["key"]}
+    reservations = Reservations(s["running"])
     for j in s["waiting"]:
-        if j["key"] and j["key"] in keys:  # its target folder is in use
+        if not reservations.reserve(j["key"]):
             if j["pid"] == pid:
                 return False
             continue
-        if j["key"]:
-            keys.add(j["key"])
         fits = not busy or used + j["mem"] <= pool
         if j["pid"] == pid:
             return fits
@@ -300,9 +323,12 @@ def cargo_key(args, action, cwd, root):
         )
         return None
     cut = args[: args.index("--")] if "--" in args else args
-    profile = opt(args, "--profile") or (
-        "release" if action == "bench" or {"--release", "-r"} & set(cut) else "dev"
-    )
+    profile = opt(args, "--profile")
+    if profile is None:
+        if action == "bench" or {"--release", "-r"} & set(cut):
+            profile = "release"
+        else:
+            profile = "*" if action == "clean" else "dev"
     profile = {"test": "dev", "debug": "dev", "bench": "release"}.get(profile, profile)
     return f"cargo:{os.path.realpath(target)}:{profile}"
 
@@ -377,13 +403,11 @@ def blocked(pressure, load):
 def same_key(s, pid, key):
     if not key:
         return False
-    if any(j["key"] == key for j in s["running"]):
-        return True
+    reservations = Reservations(s["running"])
     for j in s["waiting"]:
         if j["pid"] == pid:
-            return False
-        if j["key"] == key:
-            return True
+            return not reservations.reserve(key)
+        reservations.reserve(j["key"])
     return True
 
 
@@ -526,7 +550,7 @@ def wait_turn(mem, key, label, candidate=None, *, once=False):
             first = noted is None
             noted = now
             used = sum(j["mem"] for j in running)
-            same = key and any(j["key"] == key for j in running)
+            same = not Reservations(running).reserve(key)
             why = (
                 f"the {key[5:]} lane is busy"
                 if same and key.startswith("lane:")
