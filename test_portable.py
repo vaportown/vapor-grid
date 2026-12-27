@@ -156,6 +156,82 @@ class Portable(unittest.TestCase):
         self.assertEqual(json.loads((self.state / "log.jsonl").read_text())["mem"], 3)
         self.cli("check", "web", "surprise", code=2)
 
+    def test_incoming_check_is_visible(self):
+        self.settings.write_text(
+            json.dumps(
+                {
+                    "web": {
+                        "cwd": str(self.root),
+                        "command": [sys.executable],
+                        "accept": True,
+                    }
+                }
+            )
+        )
+        hosts = self.cli("hosts").stdout
+        self.assertNotIn("Remote checks are off.", hosts)
+        self.assertIn("web", hosts)
+        self.assertIn("incoming", self.cli("check").stdout)
+
+    @unittest.skipIf(os.name == "nt", "Unix permissions")
+    def test_unconfigured_group_writable_parent(self):
+        self.settings.parent.parent.chmod(0o775)
+        self.assertIn("Remote checks are off.", self.cli("hosts").stdout)
+        self.settings.write_text("{}")
+        self.cli("check", code=2)
+
+    def test_backfill_preserves_lane_order(self):
+        state = {
+            "running": [dict(pid=1, mem=8, key="render")],
+            "waiting": [
+                dict(pid=2, mem=5, key="web", since=1),
+                dict(pid=3, mem=1, key="web", since=2),
+                dict(pid=4, mem=1, key="docs", since=3),
+            ],
+        }
+        self.assertFalse(grid.may_start(state, 3, 10, 4))
+        self.assertTrue(grid.may_start(state, 4, 10, 4))
+
+    def test_windows_transfer_error_keeps_child_supervised(self):
+        for error, expected in ((PermissionError(), 23), (KeyboardInterrupt(), 130)):
+            with (
+                self.subTest(error=error),
+                mock.patch.object(grid.native, "WINDOWS", True),
+                mock.patch.object(grid, "state") as state,
+                mock.patch.object(grid, "started", return_value=4),
+                mock.patch.object(grid.shutil, "which", return_value=sys.executable),
+                mock.patch.object(grid.subprocess, "Popen") as spawn,
+            ):
+                ctx = state.return_value
+                ctx.__enter__.return_value = {"running": [{"pid": os.getpid()}]}
+                ctx.__exit__.side_effect = error
+                child = spawn.return_value
+                child.poll.return_value = None
+                child.wait.return_value = 23
+                self.assertEqual(grid.launch([sys.executable], True), expected)
+                child.wait.assert_called_once()
+                self.assertEqual(child.terminate.called, expected == 130)
+
+    def test_cleanup_error_cannot_change_committed_outcome(self):
+        check = grid.checks.Check(
+            "web", self.root, ("node",), "web", 2, "builder", False
+        )
+        with (
+            mock.patch.object(grid.checks, "configured", return_value={"web": check}),
+            mock.patch.object(grid.checks, "revision", return_value="a" * 40),
+            mock.patch.object(grid.checks, "connection", return_value=["ssh"]),
+            mock.patch.object(grid.checks, "read_line", return_value="prepared"),
+            mock.patch.object(grid.checks.shutil, "copyfileobj"),
+            mock.patch.object(grid.subprocess, "Popen") as spawn,
+        ):
+            proc = spawn.return_value
+            proc.stdin.write.side_effect = len
+            proc.stdout.close.side_effect = OSError()
+            proc.wait.return_value = 17
+            with self.assertRaises(SystemExit) as result:
+                grid.checks.attempt(check, float("inf"), lambda: True)
+            self.assertEqual(result.exception.code, 17)
+
     def test_invalid_config_cannot_launch(self):
         for bad in (
             {"command": "echo bad"},
@@ -328,6 +404,7 @@ class Handoff(unittest.TestCase):
 
     def test_refuse_dirty_unapproved_changed_or_disabled(self):
         self.prepare()
+        self.assert_refused(VAPOR_GRID_LOCAL="1")
         for side in (self.root, self.peer):
             extra = side / "web/untracked"
             extra.write_text("new file")
@@ -353,7 +430,6 @@ class Handoff(unittest.TestCase):
             "--allow-empty",
         )
         self.assert_refused()
-        self.assert_refused(VAPOR_GRID_LOCAL="1")
 
     def assert_refused(self, **env):
         result = self.run_client(VAPOR_GRID_MAX_WAIT="0.7", **env)

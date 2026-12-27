@@ -1,5 +1,6 @@
 """Named checks. Both users choose the command locally. SSH carries no invocation."""
 
+import contextlib
 import json
 import os
 import re
@@ -41,14 +42,14 @@ def configured():
     folder = Path.home() / ".config/vapor-grid"
     path = folder / "checks.json"
     try:
+        if native.link(path.lstat()):
+            raise ValueError
         for parent in (folder.parent, folder):
             st = parent.lstat()
             if native.link(st) or (
                 not native.WINDOWS and (st.st_uid != os.getuid() or st.st_mode & 0o022)
             ):
                 raise ValueError
-        if native.link(path.lstat()):
-            raise ValueError
         fd = os.open(path, os.O_RDONLY | native.NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
         return {}
@@ -249,8 +250,12 @@ def attempt(check, deadline, commit):
             raise SystemExit(255)
         raise
     finally:
-        proc.stdin.close()
-        proc.stdout.close()
-        if proc.poll() is None:
-            proc.kill()
+        # Closing a failed transport must never turn a committed result
+        # into a retry on the local queue.
+        for stream in (proc.stdin, proc.stdout):
+            with contextlib.suppress(OSError):
+                stream.close()
+        with contextlib.suppress(OSError):
+            if proc.poll() is None:
+                proc.kill()
             proc.wait()

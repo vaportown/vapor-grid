@@ -176,7 +176,7 @@ def state():
 
 
 def may_start(s, pid, pool, now):
-    """First come, first served. A job that fits may pass one that does not,
+    """A job that fits may pass one in another lane that does not,
     until the blocked job has waited BACKFILL seconds."""
     used = sum(j["mem"] for j in s["running"])
     busy = any(j.get("where") != "remote" for j in s["running"])
@@ -186,12 +186,13 @@ def may_start(s, pid, pool, now):
             if j["pid"] == pid:
                 return False
             continue
+        if j["key"]:
+            keys.add(j["key"])
         fits = not busy or used + j["mem"] <= pool
         if j["pid"] == pid:
             return fits
         if fits:
             used, busy = used + j["mem"], True
-            keys.add(j["key"])
         elif now - j["since"] > BACKFILL:
             return False
     return False
@@ -580,18 +581,27 @@ def launch(cmd, reserved=False):
             return 2
         # Windows exec replaces the wrapper with a different PID. Transfer
         # ownership under the queue lock, then wait for the exact exit code.
-        with state() if reserved else contextlib.nullcontext() as s:
-            proc = subprocess.Popen(cmd)
-            if reserved:
-                for job in s["running"]:
-                    if job["pid"] == os.getpid():
-                        job.update(pid=proc.pid, start=started(proc.pid))
+        proc = None
         try:
+            try:
+                with state() if reserved else contextlib.nullcontext() as s:
+                    proc = subprocess.Popen(cmd)
+                    if reserved:
+                        for job in s["running"]:
+                            if job["pid"] == os.getpid():
+                                job.update(pid=proc.pid, start=started(proc.pid))
+            except Exception:
+                if proc is None:
+                    raise
+                # A failed atomic replace leaves the wrapper's reservation in
+                # place. Keep the wrapper alive until the child has exited.
+                say("cannot transfer the reservation. Waiting for the command.")
             return proc.wait()
         except KeyboardInterrupt:
-            if proc.poll() is None:
-                proc.terminate()
-            proc.wait()
+            if proc is not None:
+                if proc.poll() is None:
+                    proc.terminate()
+                proc.wait()
             return 130
     except OSError as e:
         say(f"cannot run {cmd[0]}: {e.strerror}")
@@ -621,12 +631,16 @@ def hosts():
     host, approved = placement.remote_config() if native.MAC else (None, {})
     system = "This Mac" if native.MAC else "Windows" if native.WINDOWS else "Linux"
     print(f"local   {system}")
-    peers = {item.host for item in checks.configured().values() if item.host}
+    entries = checks.configured()
+    peers = {item.host for item in entries.values() if item.host}
+    incoming = sorted(item.name for item in entries.values() if item.accept)
+    for name in incoming:
+        print(f"accept  {name} (incoming check)")
     for peer in sorted(peers):
         print(f"remote  {peer} (named checks)")
     if host:
         print(f"remote  {host} ({len(approved)} configured)")
-    elif not peers:
+    elif not peers and not incoming:
         print("Remote checks are off.")
 
 
@@ -701,9 +715,8 @@ def named(args):
             print("No saved checks. See https://vapor.town/docs/grid#checks")
         for name in sorted(entries):
             check = entries[name]
-            print(
-                f"{name}  {check.mem:g} GB  lane {check.lane}  {check.host or 'local'}"
-            )
+            role = "accept incoming" if check.accept else (check.host or "local")
+            print(f"{name}  {check.mem:g} GB  lane {check.lane}  {role}")
         return 0
     if len(args) != 1 or args[0] not in entries:
         say("choose a saved name from vapor-grid check")
