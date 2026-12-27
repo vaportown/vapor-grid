@@ -398,8 +398,18 @@ class Handoff(unittest.TestCase):
         self.assertIn("1 passed", out)
         self.assertFalse((self.repo / "target").exists())
 
-    @unittest.skipUnless(Path("/usr/bin/swift").exists(), "requires Swift")
     def test_swift_package_runs_in_worker_and_cleans_up(self):
+        # The worker uses the system toolchain, without the caller's DEVELOPER_DIR.
+        if not Path("/usr/bin/xcrun").exists() or subprocess.run(
+            ["/usr/bin/xcrun", "--find", "xctest"],
+            env={"PATH": w.PATH, "HOME": str(self.home)},
+            capture_output=True,
+            timeout=15,
+        ).returncode:
+            reason = "The Swift fixture requires Xcode with XCTest selected system-wide"
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                self.fail(reason)
+            self.skipTest(reason)
         self.config.write_text(
             json.dumps(dict(host="builder", projects={str(self.repo): ["swift"]}))
         )
