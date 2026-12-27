@@ -357,6 +357,36 @@ class Order(unittest.TestCase):
 
 
 class Grouping(unittest.TestCase):
+    def test_cargo_config_groups_workspaces_and_keeps_distinct_profiles(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {}, clear=True):
+            root = Path(temp).resolve()
+            keys = []
+            for project in ("a", "b"):
+                work = root / project
+                (work / ".cargo").mkdir(parents=True)
+                (work / "src").mkdir()
+                (work / "Cargo.toml").write_text("[workspace]\n")
+                (work / ".cargo/config.toml").write_text('[build]\ntarget-dir="../shared"\n')
+                with mock.patch("os.getcwd", return_value=str(work / "src")):
+                    key = grid.describe("cargo", ["test"])[1]
+                    self.assertEqual(key, f"cargo:{root}/shared:dev")
+                    self.assertNotEqual(grid.describe("cargo", ["build", "-r"])[1], key)
+                    keys.append(key)
+                    with mock.patch.dict(os.environ, CARGO_BUILD_TARGET_DIR="build", CARGO_TARGET_DIR="top"):
+                        self.assertIn("/src/top:", grid.describe("cargo", ["test"])[1])
+                        self.assertIn("/src/arg:", grid.describe("cargo", ["test", "--target-dir=arg"])[1])
+            state = {"running": [{"pid": 1, "mem": 2, "key": keys[0]}],
+                     "waiting": [{"pid": 2, "mem": 2, "key": keys[1], "since": 0}]}
+            self.assertFalse(grid.may_start(state, 2, 16, 1))
+
+    def test_cargo_config_ambiguity_recommends_a_lane(self):
+        with mock.patch.object(grid, "say") as say:
+            self.assertIsNone(grid.describe("cargo", ["--config", "overrides.toml", "test"])[1])
+            self.assertIn("--lane", say.call_args.args[0])
+            say.reset_mock()
+            grid.describe("cargo", ["test", "--", "--config", "not-a-cargo-flag"])
+            say.assert_not_called()
+
     def test_cargo_test_filter_cannot_change_output_grouping(self):
         normal = grid.describe("cargo", ["test"])
         for words in (
