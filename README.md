@@ -2,61 +2,37 @@
 
 Queue builds across terminals on an Apple silicon Mac. When this Mac is busy, Vapor Grid can run eligible Cargo and Swift checks on a second Mac you trust over SSH.
 
-```sh
-vapor-grid status
-```
+## Install with Homebrew
+
+[Homebrew](https://brew.sh) installs Grid and Python together. This command then lists the hosts without connecting to another Mac.
 
 ```sh
-vapor-grid run -- cargo test
+brew install vaportown/tap/vapor-grid &&
+  vapor-grid hosts
 ```
 
-Each job runs on one machine. Grid returns the output and exit status to the terminal that submitted it. Remote build products stay in a temporary directory that the worker removes on exit.
-
-[How Grid chooses a Mac](https://vapor.town/grid) · [Setup and troubleshooting](https://vapor.town/docs/grid) · [Vapor documentation](https://vapor.town/docs)
-
-If `vapor --help` lists `grid`, `vapor grid status` and `vapor grid run -- cargo test` use the same executable on your path. Grid also works on its own.
-
-## Ask your agent
-
-```text
-Check this Mac for Apple silicon, Git, and Homebrew Python 3.12
-or later. Use https://github.com/vaportown/vapor-grid for setup.
-Reuse a working vapor-grid. If a prerequisite is missing or a
-file would be replaced, stop and tell me what you found.
-Ask before installing. Run vapor-grid hosts. In a temporary
-folder, run this command once.
-VAPOR_GRID_MAX_WAIT=10 vapor-grid run -- /bin/echo ready
-If it exits 75, check vapor-grid status and stop.
-Show me the executable path and output. Leave shell settings,
-SSH, remote hosts, and other build queues alone.
-```
-
-## Install from source
-
-Use Git and Homebrew Python 3.12 or later on an Apple silicon Mac. The launcher uses `/opt/homebrew/bin/python3`. Grid works without Vapor or a background service.
-
-```sh
-git clone --depth 1 https://github.com/vaportown/vapor-grid.git "$HOME/.local/share/vapor-grid"
-```
-
-```sh
-mkdir -p "$HOME/.local/bin" &&
-  ln -s "$HOME/.local/share/vapor-grid/grid.py" "$HOME/.local/bin/vapor-grid"
-```
-
-```sh
-export PATH="$HOME/.local/bin:$PATH"
-vapor-grid hosts
-```
-
-A fresh install prints the following lines.
+If you already have Grid, run `vapor-grid hosts` alone. A fresh install prints two lines.
 
 ```text
 local   This Mac
 Remote checks are off.
 ```
 
-The link command stops if the destination is occupied. Check the target with `ls -l "$HOME/.local/bin/vapor-grid"` before changing it. Keep the export in your shell profile to use Grid in new terminals.
+To start coding sessions in Rex, [install Vapor](https://vapor.town/docs#install). If `vapor --help` lists `grid`, this command uses the same `vapor-grid` executable on your path.
+
+```sh
+vapor grid status
+```
+
+For a standalone queue, use `vapor-grid status` and [try two jobs](#share-a-queue). You don’t need Vapor or a running service.
+
+## Ask your agent
+
+```text
+Set up Vapor Grid for local builds on this Apple silicon Mac. Reuse a working vapor-grid. If it’s missing, ask before running brew install vaportown/tap/vapor-grid. If Homebrew is missing or a file would be replaced, stop and tell me. Run vapor-grid hosts and show me the result. Leave shell settings and SSH alone.
+```
+
+[How Grid chooses a Mac](https://vapor.town/grid) · [Setup and troubleshooting](https://vapor.town/docs/grid)
 
 ## Share a queue
 
@@ -76,7 +52,7 @@ Grid estimates how much memory Cargo and Swift need from their job counts. It re
 
 By default, builds that share a Cargo target and profile or Swift scratch folder take turns. A named lane replaces that grouping. Use the same lane for commands that share outputs. A single oversized job can run alone if the Mac has capacity.
 
-For automatic queueing in the current shell, put the optional wrappers first on your path.
+If you [installed from source](#install-from-source), put the optional wrappers first on your path for automatic queueing in the current shell. The Homebrew formula leaves your build commands alone.
 
 ```sh
 export PATH="$HOME/.local/share/vapor-grid/shims:$PATH"
@@ -129,6 +105,26 @@ Grid sends selected tracked paths with their working bytes, including uncommitte
 Grid reduces its default 20 GB pool as compression or load rises. It pauses local starts when compressed memory exceeds 40%, sustained load reaches twice the core count, or a reading is missing. Set `pool_gb` and `max_wait` in `~/.config/vapor-grid/config.json` to change the pool and the wait in seconds.
 
 If no slot opens within 900 seconds by default, Grid reports that the job did not start and exits 75. The wait for `swiftc` is capped at 120 seconds. Once Grid commits a remote job, a lost SSH connection can leave its outcome unknown. Check the remote host before retrying. Grid does not replay that command.
+
+## Install from source
+
+Use Git and Homebrew Python 3.12 or later on an Apple silicon Mac. The launcher uses `/opt/homebrew/bin/python3`. Grid works without Vapor or a background service.
+
+```sh
+git clone --depth 1 https://github.com/vaportown/vapor-grid.git "$HOME/.local/share/vapor-grid"
+```
+
+```sh
+mkdir -p "$HOME/.local/bin" &&
+  ln -s "$HOME/.local/share/vapor-grid/grid.py" "$HOME/.local/bin/vapor-grid"
+```
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+vapor-grid hosts
+```
+
+The link command stops if the destination is occupied. Check the target with `ls -l "$HOME/.local/bin/vapor-grid"` before changing it. Keep the export in your shell profile to use Grid in new terminals.
 
 ## Verify the queue
 
