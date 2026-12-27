@@ -16,7 +16,7 @@ parser.add_argument("--list", action="store_true", help="preview changes without
 args = parser.parse_args()
 os.chdir(Path(__file__).resolve().parents[1])
 selection = [
-    "cargo", "mutants", "--package", "vapor-grid", "--file", "src/queue.rs",
+    "cargo", "mutants", "--no-config", "--package", "vapor-grid", "--file", "src/queue.rs",
     "--re", "State::may_start|Reservations.*::reserve|State::same_lane",
 ]
 if args.list:
@@ -38,7 +38,13 @@ with tempfile.TemporaryDirectory() as tmp:
         try:
             status = child.wait(timeout=300)
         except (KeyboardInterrupt, subprocess.TimeoutExpired):
-            os.killpg(child.pid, signal.SIGKILL)
+            # cargo-mutants manages Cargo in a separate process group. Give it
+            # time to stop that group and release the temporary checkout.
+            child.send_signal(signal.SIGINT)
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
             raise SystemExit("Interrupted or timed out. The mutation run is incomplete.")
 
 report = output / "mutants.out" / "outcomes.json"
