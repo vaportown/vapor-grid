@@ -139,6 +139,7 @@ pub fn describe(cmd: &[String], mem: Option<f64>, lane: Option<String>) -> anyho
                         {
                             "release"
                         }
+                        None if action == Some("clean") => "*",
                         None => "dev",
                     };
                     key = Some(format!("cargo:{}:{profile}", path(target)));

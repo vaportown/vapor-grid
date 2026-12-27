@@ -357,6 +357,22 @@ class Order(unittest.TestCase):
 
 
 class Grouping(unittest.TestCase):
+    def test_clean_reserves_all_profiles_and_keeps_its_place(self):
+        def job(pid, args):
+            key = grid.describe("cargo", args.split())[1]
+            return {"key": key, "mem": 1, "pid": pid, "since": 0}
+
+        dev, clean, release = job(1, "build"), job(2, "clean"), job(3, "build -r")
+        for first, second in [(release, clean), (clean, release), (dev, clean)]:
+            state = {"running": [first], "waiting": [second]}
+            self.assertTrue(grid.same_key(state, second["pid"], second["key"]))
+            self.assertFalse(grid.may_start(state, second["pid"], 16, 1))
+        state = {"running": [dev], "waiting": [clean, release, job(4, "clean --target-dir other")]}
+        self.assertFalse(grid.may_start(state, 3, 16, 1))
+        self.assertTrue(grid.may_start(state, 4, 16, 1))
+        state["waiting"][0] = job(2, "clean --profile test")
+        self.assertTrue(grid.may_start(state, 3, 16, 1))
+
     def test_cargo_config_groups_workspaces_and_keeps_distinct_profiles(self):
         with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {}, clear=True):
             root = Path(temp).resolve()
