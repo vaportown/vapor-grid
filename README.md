@@ -88,7 +88,7 @@ These wrappers cover common build actions in Cargo, Swift, `swiftc`, `xcodebuild
 
 **Only approve code and machines you trust.** A build can execute scripts with the permissions of the remote SSH account. Use a dedicated account. The temporary home directory is not a security sandbox. Review the working files and command arguments for secrets before enabling remote work.
 
-1. Set up an SSH alias such as `builder` and verify its host key yourself. Both Macs need Homebrew Python and matching tools. Grid uses Homebrew Rust for Cargo and the system Swift command for Swift.
+1. Set up an SSH alias such as `builder` and verify its host key yourself. Both Macs need Homebrew Python and matching tools. Grid uses Homebrew Rust for Cargo and the system Swift command for Swift. For packages that use XCTest, check that `env -u DEVELOPER_DIR xcrun --find xctest` finds the test runner on each Mac that will run the tests.
 2. In a self-contained Git checkout, preview the paths Grid can send. Use `swift` instead of `cargo` for a Swift package.
 
    ```sh
@@ -132,7 +132,7 @@ If no slot opens within 900 seconds by default, Grid reports that the job did no
 
 ## Verify the queue
 
-From the repository root on macOS, run the tests with synthetic checkouts and disposable homes. The worker tests use local pipes in place of SSH. The compile test requires Homebrew Rust.
+From the repository root on macOS, run the tests with synthetic checkouts and disposable homes. The worker tests use local pipes in place of SSH. The Rust sample requires Homebrew Rust. The Swift sample requires Xcode with Swift 5.9 or later and XCTest selected system-wide. If the test runner is missing, the suite skips the Swift sample locally and fails on GitHub Actions.
 
 ```sh
 python3 -ISB -m unittest discover -v
