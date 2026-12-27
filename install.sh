@@ -18,14 +18,15 @@ install_grid() {
     name=vapor-grid-$target
     dir="$HOME/.local/bin"
     dest="$dir/vapor-grid"
-    if [ -x "$dest" ]; then
-        echo "Keeping $dest"
-        "$dest" --version
-        return
-    fi
-    if command -v vapor-grid >/dev/null 2>&1; then
-        echo "Keeping $(command -v vapor-grid)"
-        vapor-grid --version
+    current=$(command -v vapor-grid || true)
+    if [ -z "$current" ] && [ -x "$dest" ]; then current="$dest"; fi
+    if [ -n "$current" ]; then
+        echo "Keeping $current"
+        if ! installed=$("$current" --version 2>/dev/null); then
+            echo "To switch to Rust, upgrade vapor-grid with Homebrew or remove the uv tool and retry." >&2
+            exit 1
+        fi
+        echo "$installed"
         return
     fi
     for tool in curl awk mktemp; do

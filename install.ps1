@@ -9,7 +9,9 @@
     $found = Get-Command vapor-grid -CommandType Application -ErrorAction SilentlyContinue
     if ($found) {
         Write-Output "Keeping $($found.Source)"
-        & $found.Source --version
+        $installed = & $found.Source --version
+        if ($LASTEXITCODE) { throw 'To switch to Rust, remove the uv tool and retry.' }
+        Write-Output $installed
         return
     }
     if (-not (Test-Path -LiteralPath $exe)) {
@@ -31,6 +33,8 @@
         }
     }
     $env:PATH = "$dir;$env:PATH"
-    & $exe --version
+    $installed = & $exe --version
+    if ($LASTEXITCODE) { throw 'Check your installation before replacing it.' }
+    Write-Output $installed
     Write-Output 'Use $HOME\.local\bin\vapor-grid.exe or add its folder to your user path in new terminals.'
 }

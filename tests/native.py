@@ -28,6 +28,12 @@ class Native(unittest.TestCase):
     test_permissions = old.Portable.test_unconfigured_group_writable_parent
     test_invalid = old.Portable.test_invalid_config_cannot_launch
 
+    def test_run_lane_preserves_existing_names(self):
+        for name in [".build", "_render", "-job"]:
+            self.cli("run", "--lane", name, "--", sys.executable, "-c", "pass")
+        self.cli("save", ".build", "--", sys.executable, code=2)
+        self.cli("save", "valid", "--lane", "_render", "--", sys.executable, code=2)
+
     def test_save_and_repeat(self):
         spec = ["save", "test", "--mem", "1", "--", sys.executable, "-c", "print(42)"]
         self.cli(*spec)

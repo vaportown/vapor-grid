@@ -90,11 +90,14 @@ pub fn atomic(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn name(s: &str, limit: usize) -> bool {
-    s.len() <= limit
-        && s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+pub fn lane(s: &str, limit: usize) -> bool {
+    (1..=limit).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+pub fn name(s: &str, limit: usize) -> bool {
+    s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric) && lane(s, limit)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -190,14 +193,23 @@ pub fn save(id: &str, spec: Check) -> Result<()> {
     directory(&dir, false)?;
     let _guard = lock(&dir.join("checks.lock"))?;
     let mut map = checks()?;
-    if let Some(old) = map.get(id) {
+    if let Some(old) = map.get_mut(id) {
+        // Only an explicit allow or a successful connect can give a local
+        // check a remote role. Never change a command or switch its peer.
+        let mut updated = old.clone();
+        if old.host.is_none() && !old.accept {
+            updated.host.clone_from(&spec.host);
+            updated.accept = spec.accept;
+        }
+        if updated != spec {
+            bail!(
+                "{id} already exists. Choose another name or edit {}",
+                dir.join("checks.json").display()
+            );
+        }
         if *old == spec {
             return Ok(());
         }
-        bail!(
-            "{id} already exists. Choose another name or edit {}",
-            dir.join("checks.json").display()
-        );
     }
     map.insert(id.to_owned(), spec);
     let mut bytes = serde_json::to_vec_pretty(&map)?;

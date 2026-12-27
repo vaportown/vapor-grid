@@ -133,7 +133,10 @@ esac
             env=remote_env, cwd=case.peer/"web",
         )
         assert await program.wait() == 0
+        await cli("save", *pair[2:])
         await cli(*pair)
+        await cli(*pair)
+        await cli(*pair, "changed", code=2)
         assert not marker.exists()
         assert (await cli("check", "suite"))[0] == b"local"
         assert (await cli("check", "--remote", "suite", code=17))[0] == b"hello"

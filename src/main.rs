@@ -217,8 +217,8 @@ fn command(action: &str, mut args: &[String]) -> Result<i32> {
             }
             "--lane" => {
                 ensure!(
-                    config::name(value, 80),
-                    "use a lane name starting with a letter or digit"
+                    config::lane(value, 80),
+                    "use up to 80 letters, digits, dots, underscores, or hyphens"
                 );
                 lane = Some(value.clone());
             }
