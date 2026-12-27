@@ -240,7 +240,60 @@ def cargo_action(args):
     return None
 
 
-def describe(tool, args):
+def cargo_target(args, cwd, root):
+    target = opt(args, "--target-dir")
+    if target:
+        return cwd / target
+    if opt(args, "--config") is not None:
+        # A command-line override can itself name another configuration file.
+        return None
+    target = os.environ.get("CARGO_TARGET_DIR") or os.environ.get("CARGO_BUILD_TARGET_DIR")
+    if target:
+        return cwd / target
+
+    import tomllib
+
+    # Cargo starts its search at the invocation directory, even with
+    # --manifest-path. A relative value is based above the .cargo directory.
+    for base in (cwd, *cwd.parents):
+        folder = base / ".cargo"
+        path = folder / "config"
+        if not path.exists():
+            path = folder / "config.toml"
+        if not path.exists():
+            continue
+        if not path.is_file() or path.is_symlink() or folder.is_symlink():
+            return None
+        try:
+            with path.open("rb") as file:
+                config = tomllib.load(file)
+        except (OSError, ValueError, RecursionError):
+            return None
+        build = config.get("build", {})
+        if "include" in config or not isinstance(build, dict):
+            return None
+        if "target-dir" in build:
+            target = build["target-dir"]
+            return base / target if isinstance(target, str) and target else None
+    return Path(root) / "target"
+
+
+def cargo_key(args, action, cwd, root):
+    if action == "install":
+        return None
+    target = cargo_target(args, cwd, root)
+    if target is None:
+        say("cannot resolve Cargo target directory. Use vapor-grid run --lane NAME -- cargo … for shared outputs.")
+        return None
+    cut = args[: args.index("--")] if "--" in args else args
+    profile = opt(args, "--profile") or (
+        "release" if action == "bench" or {"--release", "-r"} & set(cut) else "dev"
+    )
+    profile = {"test": "dev", "debug": "dev", "bench": "release"}.get(profile, profile)
+    return f"cargo:{os.path.realpath(target)}:{profile}"
+
+
+def describe(tool, args, *, lane=None):
     """Return (memory in GB, exclusive folder key, label) for a wrapped tool."""
     cwd = os.getcwd()
     if tool == "cargo":
@@ -249,28 +302,10 @@ def describe(tool, args):
         mem = min(6.0, 1.5 + 0.75 * jobs_of(args, "CARGO_BUILD_JOBS")) * (
             0.6 if light else 1
         )
+        start = (Path(cwd) / (opt(args, "-C") or ".")).resolve()
         man = opt(args, "--manifest-path")
-        root = cargo_root(
-            os.path.dirname(os.path.abspath(man)) if man else opt(args, "-C") or cwd
-        )
-        target = (
-            opt(args, "--target-dir")
-            or os.environ.get("CARGO_TARGET_DIR")
-            or os.path.join(root, "target")
-        )
-        cut = args[: args.index("--")] if "--" in args else args
-        prof = opt(args, "--profile") or (
-            "release"
-            if action in ("bench", "install") or {"--release", "-r"} & set(cut)
-            else "dev"
-        )
-        prof = {"test": "dev", "debug": "dev", "bench": "release"}.get(prof, prof)
-        # `cargo install` builds in its own temporary folder.
-        key = (
-            None
-            if action == "install"
-            else "cargo:" + os.path.realpath(target) + ":" + prof
-        )
+        root = cargo_root((start / man).parent if man else start)
+        key = None if lane else cargo_key(args, action, start, root)
         return round(mem, 1), key, f"cargo in {root}"
     if tool == "swift":
         mem = min(6.0, 1.5 + 0.75 * jobs_of(args))
@@ -647,7 +682,7 @@ def main(a):
             )
 
             def reservation():
-                estimate, key, label = describe(os.path.basename(a[0]), a[1:])
+                estimate, key, label = describe(os.path.basename(a[0]), a[1:], lane=lane)
                 return mem or estimate, "lane:" + lane if lane else key, label
 
             return queue(a, reservation, candidate)

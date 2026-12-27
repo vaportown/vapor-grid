@@ -74,7 +74,7 @@ Use `vapor-grid jobs` in a third terminal to see which process is waiting. Press
 
 Grid estimates how much memory Cargo and Swift need from their job counts. It reserves 6 GB for `xcodebuild` and 2 GB for other commands by default. Use `--mem 6` before the separator to reserve 6 GB instead. This estimate controls admission. The operating system controls memory use.
 
-By default, builds that share a Cargo target and profile or Swift scratch folder take turns. A named lane replaces that grouping. Use the same lane for commands that share outputs. A single oversized job can run alone if the Mac has capacity.
+By default, builds that share a Cargo target and profile or Swift scratch folder take turns. Grid looks for `--target-dir`, `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`, and `build.target-dir` in local Cargo configuration, starting where you invoke Cargo. Use a named lane for shared outputs set by `--config`, included files, or a separate Cargo home. A named lane replaces that grouping. Use the same lane for commands that share outputs. A single oversized job can run alone if the Mac has capacity.
 
 For automatic queueing in the current shell, put the optional wrappers first on your path.
 
