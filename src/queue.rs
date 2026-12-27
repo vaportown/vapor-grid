@@ -171,7 +171,7 @@ impl State {
         }
         !reservations.reserve(job)
     }
-    fn may_start(&self, pid: u32, pool: f64) -> bool {
+    fn may_start(&self, pid: u32, pool: f64, now: impl Fn() -> f64) -> bool {
         let mut used: f64 = self.running.iter().map(|j| j.mem).sum();
         let mut busy = self.running.iter().any(|j| !j.remote());
         let mut reservations = self.running_reservations();
@@ -218,7 +218,7 @@ pub fn admit(job: &Job) -> Result<bool> {
     }
     change(|s| {
         s.enqueue(job);
-        if s.may_start(job.pid, capacity.pool) {
+        if s.may_start(job.pid, capacity.pool, now) {
             s.start(job);
             true
         } else {
@@ -278,7 +278,7 @@ pub fn run(job: Job, cmd: &[String], target: Option<(&str, &Check)>, force: bool
             let go = !force
                 && (!expired || (first && limit.is_zero()))
                 && !capacity.paused
-                && s.may_start(job.pid, capacity.pool);
+                && s.may_start(job.pid, capacity.pool, now);
             let probe = !same && !s.running.iter().any(Job::remote);
             if go {
                 s.start(&job)
@@ -429,6 +429,57 @@ mod tests {
         job
     }
 
+    fn job(pid: u32, mem: f64) -> Job {
+        Job {
+            pid,
+            start: None,
+            mem,
+            key: None,
+            label: format!("job {pid}"),
+            since: 1_000.,
+            managed: true,
+            location: None,
+        }
+    }
+
+    #[test]
+    fn capacity_includes_the_jobs_ahead_that_can_start() {
+        let mut state = State::default();
+        state.running.push(job(1, 2.));
+        let first = job(2, 3.);
+        state.enqueue(&first);
+        state.enqueue(&job(3, 1.));
+        assert!(state.may_start(2, 5., || 1_000.));
+        assert!(!state.may_start(2, 4.5, || 1_000.));
+        assert!(!state.may_start(3, 5., || 1_000.));
+        assert!(state.may_start(3, 6., || 1_000.));
+        state.remove(&first);
+        assert!(state.may_start(3, 5., || 1_000.));
+    }
+
+    #[test]
+    fn a_smaller_job_can_pass_a_blocked_waiter_for_three_minutes() {
+        let mut state = State::default();
+        state.running.push(job(1, 2.));
+        let large = job(2, 4.);
+        state.enqueue(&large);
+        state.enqueue(&job(3, 1.));
+        assert!(state.may_start(3, 5., || 1_180.));
+        assert!(!state.may_start(3, 5., || 1_181.));
+        state.remove(&large);
+        assert!(state.may_start(3, 5., || 1_181.));
+    }
+
+    #[test]
+    fn a_remote_job_leaves_the_local_pool_idle() {
+        let mut state = State::default();
+        let mut remote = job(1, 0.);
+        remote.location = Some("remote".into());
+        state.running.push(remote);
+        state.enqueue(&job(2, 6.));
+        assert!(state.may_start(2, 5., || 1_000.));
+    }
+
     #[test]
     fn clean_reserves_the_whole_target_unless_a_profile_is_requested() {
         for (other, overlaps) in [
@@ -452,7 +503,7 @@ mod tests {
                     }
                     state.enqueue(second);
                     assert_eq!(state.same_lane(second), overlaps, "{:?}", first.key);
-                    assert_eq!(state.may_start(second.pid, 16.), !overlaps);
+                    assert_eq!(state.may_start(second.pid, 16., now), !overlaps);
                 }
             }
         }
@@ -465,11 +516,11 @@ mod tests {
         state.enqueue(&cargo("clean", 2, None));
         state.enqueue(&cargo("build --profile dist", 3, None));
         state.enqueue(&cargo("clean", 4, Some("manual")));
-        assert!(!state.may_start(2, 16.));
-        assert!(!state.may_start(3, 16.));
-        assert!(state.may_start(4, 16.));
+        assert!(!state.may_start(2, 16., now));
+        assert!(!state.may_start(3, 16., now));
+        assert!(state.may_start(4, 16., now));
         state.running.clear();
-        assert!(state.may_start(2, 16.));
-        assert!(!state.may_start(3, 16.));
+        assert!(state.may_start(2, 16., now));
+        assert!(!state.may_start(3, 16., now));
     }
 }
