@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Check the queue on macOS or Linux. Install cargo-mutants with
+cargo install --locked --version 27.1.0 cargo-mutants
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import tempfile
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--list", action="store_true", help="preview changes without building")
+args = parser.parse_args()
+os.chdir(Path(__file__).resolve().parents[1])
+selection = [
+    "cargo", "mutants", "--package", "vapor-grid", "--file", "src/queue.rs",
+    "--re", "State::may_start|Reservations.*::reserve|State::same_lane",
+]
+if args.list:
+    print(subprocess.check_output([*selection, "--list"], text=True), end="")
+    raise SystemExit(0)
+
+Path("target").mkdir(exist_ok=True)
+output = Path(tempfile.mkdtemp(prefix="mutations-", dir="target")).resolve()
+print(f"Report in {output / 'mutants.out'}", flush=True)
+command = [
+    *selection, "--jobs", "1", "--build-timeout", "240", "--timeout", "30",
+    "--output", str(output), "--cargo-arg=--locked", "--cargo-arg=--bin=vapor-grid",
+    "--", "--", "queue::tests::",
+]
+# Keep a cold build, the baseline, and all mutants within one five-minute run.
+signal.signal(signal.SIGTERM, signal.default_int_handler)
+with tempfile.TemporaryDirectory() as tmp:
+    with subprocess.Popen(command, start_new_session=True, env=dict(os.environ, TMPDIR=tmp)) as child:
+        try:
+            status = child.wait(timeout=300)
+        except (KeyboardInterrupt, subprocess.TimeoutExpired):
+            os.killpg(child.pid, signal.SIGKILL)
+            raise SystemExit("Interrupted or timed out. The mutation run is incomplete.")
+
+report = output / "mutants.out" / "outcomes.json"
+if not report.is_file():
+    raise SystemExit("No mutation report. Check the cargo-mutants output.")
+result = json.loads(report.read_text())
+if not result["total_mutants"] or result["caught"] + result["missed"] != result["total_mutants"]:
+    raise SystemExit("Incomplete mutation run. Review the report before drawing conclusions.")
+raise SystemExit(status)
