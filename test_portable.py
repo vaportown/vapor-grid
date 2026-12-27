@@ -194,7 +194,12 @@ import grid
 grid.POLL=0.02
 grid.checks.connection=lambda host: [sys.executable, "-ISB", "-c", sys.argv[2], sys.argv[1], sys.argv[3]]
 if sys.argv[4]=="lost":
-    def lost(*args, **kwargs):
+    def lost(source, destination):
+        # Fail delivery after the command produced its output. Waiting for
+        # EOF also keeps Windows from removing a live process's directory.
+        output=source.read()
+        if output.strip()!=b"peer hello":
+            sys.exit(24)
         raise BrokenPipeError
     grid.checks.shutil.copyfileobj=lost
 sys.exit(grid.main(["check","suite"]))
