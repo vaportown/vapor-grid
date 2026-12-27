@@ -1,0 +1,108 @@
+"""Run against the shipping native executable, with no Vapor installation."""
+import json
+import os
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import test_portable as old
+
+BINARY = str(Path(sys.argv.pop(1)).resolve())
+LEGACY = old.CLI
+old.CLI = [BINARY]
+
+
+class Native(unittest.TestCase):
+    setUp = old.Portable.setUp
+    cli = old.Portable.cli
+    git = old.Handoff.git
+    prepare = old.Handoff.prepare
+    test_argv = old.Portable.test_arbitrary_command_arguments_and_exit
+    test_lane = old.Portable.test_busy_lane_and_nested_call_across_processes
+    test_errors = old.Portable.test_missing_executable_and_bad_options
+    test_windows = old.Portable.test_native_batch_launcher
+    test_named = old.Portable.test_named_check_runs_from_its_folder_without_git
+    test_visible = old.Portable.test_incoming_check_is_visible
+    test_permissions = old.Portable.test_unconfigured_group_writable_parent
+    test_invalid = old.Portable.test_invalid_config_cannot_launch
+
+    def test_save_and_repeat(self):
+        spec = ["save", "test", "--mem", "1", "--", sys.executable, "-c", "print(42)"]
+        self.cli(*spec)
+        self.cli(*spec)
+        self.cli(*spec, "extra", code=2)
+        self.cli("save", "other", "--", sys.executable)
+        self.assertEqual(self.cli("check", "test").stdout.strip(), "42")
+        self.assertIn("other", self.cli("check").stdout)
+        self.cli("setup", "-Ffake", code=2)
+        self.cli("setup", "builder", VAPOR_GRID_LOCAL="1", code=2)
+        self.cli("connect", "bad/host", "id", "--", sys.executable, code=2)
+        self.cli("allow", "web", "--", sys.executable, code=2)
+        self.assertEqual(set(json.loads(self.settings.read_text())), {"test", "other"})
+
+    def test_upgrade_running_and_waiting(self):
+        for holder, waiter in [(LEGACY, [BINARY]), ([BINARY], LEGACY)]:
+            job = ["run", "--lane", "web", "--", sys.executable, "-c"]
+            with subprocess.Popen(
+                [*holder, *job, "print('ready', flush=True); input()"],
+                env=self.env, cwd=self.root, stdin=-1, stdout=-1, text=True,
+            ) as proc:
+                try:
+                    self.assertEqual(proc.stdout.readline().strip(), "ready")
+                    result = subprocess.run(
+                        [*waiter, *job, "print('wrong')"],
+                        env=self.env, cwd=self.root, capture_output=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 75, result.stderr)
+                    self.assertEqual(result.stdout, b"")
+                finally:
+                    proc.communicate("\n", timeout=10)
+        self.assertIn("No running", self.cli("jobs").stdout)
+
+    def test_server(self):
+        self.prepare()
+        cwd = self.peer / "web"
+        env = dict(self.env, HOME=str(self.peer), USERPROFILE=str(self.peer))
+        allowed = [BINARY, "allow", "foo", "--mem", "0.1", "--", sys.executable,
+                   "-c", "print('remote'); raise SystemExit(17)"]
+        for _ in range(2):
+            subprocess.run(allowed, cwd=cwd, env=env, timeout=10, check=True)
+        rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=cwd, env=env, text=True).strip()
+        hello = f"grid1 foo {rev}\n"
+        def run(request, code, out, **extra):
+            result = subprocess.run(
+                [BINARY, "_peer"], input=request, env={**env, **extra},
+                cwd=self.peer, capture_output=True, timeout=20, text=True,
+            )
+            self.assertEqual((result.returncode, result.stdout.strip()), (code, out), result.stderr)
+
+        run(hello + "stop\n", 1, "prepared")
+        run(hello, 2, "prepared")
+        run(hello + "go\n", 75, "busy", VAPOR_GRID_POOL_GB="0.01")
+        run(hello + "go\n", 75, "busy", VAPOR_GRID_LOAD="3")
+        run(hello + "go\n", 1, "inputs", GIT_DIR=str(cwd / ".git"))
+        run(hello.replace("foo", "other") + "go\n", 1, "inputs")
+        run(hello.replace(rev, "0" * 40) + "go\n", 1, "inputs")
+        run(hello.replace(rev, rev + " extra") + "go\n", 2, "")
+        run(hello + "go\n", 17, "prepared\nremote")
+        for change in [self.remote, cwd / "untracked"]:
+            with subprocess.Popen([BINARY, "_peer"], env=env, cwd=cwd, stdin=-1,
+                                  stdout=-1, stderr=-1, text=True) as peer:
+                peer.stdin.write(hello)
+                peer.stdin.flush()
+                self.assertEqual(peer.stdout.readline().strip(), "prepared")
+                old_bytes = change.read_bytes() if change.exists() else None
+                change.write_text("{}")
+                out, err = peer.communicate("go\n", timeout=10)
+                self.assertEqual(peer.returncode, 2, (out, err))
+                self.assertNotIn("remote", out)
+                if old_bytes is None:
+                    change.unlink()
+                else:
+                    change.write_bytes(old_bytes)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

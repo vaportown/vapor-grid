@@ -51,10 +51,67 @@ jobs:
           /opt/homebrew/bin/python3 -ISB -m unittest discover -p test_placement.py -v
           ./grid.py status
           ./grid.py run -- /usr/bin/true
+
+  native:
+    name: Rust on ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            suffix: .exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      TARGET: ${{ matrix.target }}
+      ASSET: vapor-grid-${{ matrix.target }}${{ matrix.suffix }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Check the native executable
+        run: |
+          rustup target add "$TARGET"
+          cargo fmt --check
+          cargo clippy --locked --all-targets --target "$TARGET" -- -D warnings
+          cargo test --locked --target "$TARGET"
+          cargo build --locked --release --target "$TARGET"
+          cp "target/$TARGET/release/vapor-grid${{ matrix.suffix }}" "$ASSET"
+          "./$ASSET" --version
+          python -ISB tests/native.py "$ASSET"
+      - name: Test the Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tests/windows.ps1 $env:ASSET
+      - name: Exercise installation and handoff over loopback SSH
+        if: runner.os == 'Linux'
+        run: |
+          python -m pip install asyncssh==2.25.0
+          python -IB tests/loopback.py "$ASSET"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
   required:
     name: Required
     if: always()
-    needs: [portable, mac]
+    needs: [portable, mac, native]
     runs-on: ubuntu-24.04
     steps:
       - name: Require each operating system
