@@ -481,6 +481,39 @@ mod tests {
     }
 
     #[test]
+    fn grouped_job_count_and_manifest_stay_with_the_build() {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = root.path().join("Cargo.toml");
+        std::fs::write(&manifest, "[workspace]\n").unwrap();
+        let path = manifest.display().to_string();
+        let build = |options: Vec<String>| {
+            let mut argv = vec!["cargo".to_owned(), "run".to_owned()];
+            argv.extend(options);
+            let job = crate::tools::describe(&argv, None, None).unwrap();
+            (job.mem, job.key)
+        };
+        let expected = build(vec![
+            "--release".into(),
+            "--jobs=1".into(),
+            "--manifest-path".into(),
+            path.clone(),
+        ]);
+        assert_eq!(expected.0, 2.2);
+        for args in [
+            vec!["-qrj1".into(), "-m".into(), path.clone()],
+            vec![format!("-qrm{path}"), "-j1".into()],
+            vec![
+                format!("-qrm={path}"),
+                "-j1".into(),
+                "arg".into(),
+                "-j8".into(),
+            ],
+        ] {
+            assert_eq!(build(args), expected);
+        }
+    }
+
+    #[test]
     fn clean_reserves_the_whole_target_unless_a_profile_is_requested() {
         for (other, overlaps) in [
             ("clean", true),
@@ -488,6 +521,18 @@ mod tests {
             ("clean --profile bench", true),
             ("test -r", true),
             ("build -qr", true),
+            ("run placeholder -qr", false),
+            ("r arg -rq", false),
+            ("run --bin cli arg -qr", false),
+            ("run --bin=cli arg -qr", false),
+            ("run -qF feature arg -qr", false),
+            ("run -qr arg", true),
+            ("run --bin cli -qr arg", true),
+            ("run -qF feature -r arg", true),
+            ("--color never r -vvr arg", true),
+            ("run -qr arg --profile dev --target-dir other", true),
+            ("run arg --release", false),
+            ("test filter -qr", true),
             ("build -rq", true),
             ("build -vvr", true),
             ("build -qrj2", true),

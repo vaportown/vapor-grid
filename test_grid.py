@@ -357,6 +357,20 @@ class Order(unittest.TestCase):
 
 
 class Grouping(unittest.TestCase):
+    def test_grouped_job_count_and_manifest_stay_with_the_build(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {}, clear=True):
+            manifest = Path(temp).resolve() / "Cargo.toml"
+            manifest.write_text("[workspace]\n")
+            expected = grid.describe("cargo", [
+                "build", "--release", "--jobs", "1", "--manifest-path", str(manifest),
+            ])
+            for args in (
+                ["build", "-qrj1", "-m", str(manifest)],
+                ["build", "-qrm" + str(manifest), "-j1"],
+                ["run", "-qrm=" + str(manifest), "-j1", "arg", "-j8"],
+            ):
+                self.assertEqual(grid.describe("cargo", args), expected)
+
     def test_release_in_a_short_option_group_reserves_the_release_profile(self):
         def job(pid, args):
             key = grid.describe("cargo", args.split())[1]
@@ -365,6 +379,18 @@ class Grouping(unittest.TestCase):
         clean = job(1, "clean --release")
         for args, overlaps in (
             ("build -qr", True),
+            ("run placeholder -qr", False),
+            ("r arg -rq", False),
+            ("run --bin cli arg -qr", False),
+            ("run --bin=cli arg -qr", False),
+            ("run -qF feature arg -qr", False),
+            ("run -qr arg", True),
+            ("run --bin cli -qr arg", True),
+            ("run -qF feature -r arg", True),
+            ("--color never r -vvr arg", True),
+            ("run -qr arg --profile dev --target-dir other", True),
+            ("run arg --release", False),
+            ("test filter -qr", True),
             ("build -rq", True),
             ("build -vvr", True),
             ("build -qrj2", True),

@@ -263,14 +263,40 @@ def cargo_root(start):
         d = os.path.dirname(d)
 
 
-def cargo_action(args):
+def cargo_args(args):
+    """Expand short Cargo options and leave the program's arguments alone."""
+    action, options = None, []
     words = iter(args)
     for word in words:
-        if word in ("--config", "--color", "-C", "-Z", "--manifest-path"):
-            next(words, None)
-        elif not word.startswith(("-", "+")):
-            return word
-    return None
+        if word == "--":
+            break
+        if word in (
+            "--config", "--color", "--manifest-path", "--message-format",
+            "--package", "--bin", "--example", "--features", "--jobs",
+            "--profile", "--target", "--target-dir",
+        ):
+            options.extend((word, next(words, "")))
+        elif word.startswith("--"):
+            options.append(word)
+        elif word.startswith("-") and word != "-":
+            # Only switches without a value can precede -r. In -qFr, r is a feature.
+            for i, flag in enumerate(word[1:], 1):
+                if flag == "r":
+                    options.append("--release")
+                elif flag in "CZmpFj":
+                    tail = word[i + 1:]
+                    name = "--manifest-path" if flag == "m" else "-" + flag
+                    options.extend((name, tail.removeprefix("=") if tail else next(words, "")))
+                    break
+                elif flag not in "qvn":
+                    break
+        elif action is None:
+            if not word.startswith("+"):
+                action = word
+        elif action in ("run", "r"):
+            # A test filter, in contrast, does not end Cargo options.
+            break
+    return action, options
 
 
 def cargo_target(args, cwd, root):
@@ -313,13 +339,6 @@ def cargo_target(args, cwd, root):
     return Path(root) / "target"
 
 
-def cargo_release(arg):
-    # Only switches without a value can precede -r. In -qFr, r is a feature.
-    return arg == "--release" or (
-        arg.startswith("-") and arg[1:].lstrip("qvn").startswith("r")
-    )
-
-
 def cargo_key(args, action, cwd, root):
     if action == "install":
         return None
@@ -329,10 +348,9 @@ def cargo_key(args, action, cwd, root):
             "cannot resolve Cargo target directory. Use vapor-grid run --lane NAME -- cargo … for shared outputs."
         )
         return None
-    cut = args[: args.index("--")] if "--" in args else args
     profile = opt(args, "--profile")
     if profile is None:
-        if action == "bench" or any(map(cargo_release, cut)):
+        if action == "bench" or "--release" in args:
             profile = "release"
         else:
             profile = "*" if action == "clean" else "dev"
@@ -344,7 +362,7 @@ def describe(tool, args, *, lane=None):
     """Return (memory in GB, exclusive folder key, label) for a wrapped tool."""
     cwd = os.getcwd()
     if tool == "cargo":
-        action = cargo_action(args)
+        action, args = cargo_args(args)
         light = action in ("check", "c", "clippy")
         mem = min(6.0, 1.5 + 0.75 * jobs_of(args, "CARGO_BUILD_JOBS")) * (
             0.6 if light else 1
