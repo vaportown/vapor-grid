@@ -487,6 +487,17 @@ mod tests {
             ("clean --release", true),
             ("clean --profile bench", true),
             ("test -r", true),
+            ("build -qr", true),
+            ("build -rq", true),
+            ("build -vvr", true),
+            ("build -qrj2", true),
+            ("clean -qr", true),
+            ("build -qFr", false),
+            ("build -prelease", false),
+            ("build -Fr", false),
+            ("build -qr --target-dir different", false),
+            ("test -- -qr --release", false),
+            ("test -- --profile release", false),
             ("clean --profile dev", false),
             ("build", false),
             ("clean --target-dir different", false),
@@ -502,11 +513,26 @@ mod tests {
                         state.enqueue(first);
                     }
                     state.enqueue(second);
-                    assert_eq!(state.same_lane(second), overlaps, "{:?}", first.key);
+                    assert_eq!(
+                        state.same_lane(second),
+                        overlaps,
+                        "{:?}, {:?}",
+                        first.key,
+                        second.key
+                    );
                     assert_eq!(state.may_start(second.pid, 16., now), !overlaps);
                 }
             }
         }
+    }
+
+    #[test]
+    fn grouped_release_clean_leaves_dev_jobs_alone() {
+        let mut state = State::default();
+        state.running.push(cargo("clean -qr", 1, None));
+        let dev = cargo("build -qFr", 2, None);
+        state.enqueue(&dev);
+        assert!(state.may_start(2, 16., now));
     }
 
     #[test]

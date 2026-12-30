@@ -88,6 +88,14 @@ fn path(dir: PathBuf) -> String {
         .to_owned()
 }
 
+fn cargo_release(arg: &str) -> bool {
+    // Stop at the first switch that could consume a value. In -qFr, r is a feature.
+    arg == "--release"
+        || arg
+            .strip_prefix('-')
+            .is_some_and(|flags| flags.trim_start_matches(['q', 'v', 'n']).starts_with('r'))
+}
+
 pub fn describe(cmd: &[String], mem: Option<f64>, lane: Option<String>) -> anyhow::Result<Job> {
     let cwd = env::current_dir()?;
     let tool = Path::new(&cmd[0])
@@ -135,7 +143,7 @@ pub fn describe(cmd: &[String], mem: Option<f64>, lane: Option<String>) -> anyho
                         Some("bench") => "release",
                         Some(s) => s,
                         None if action == Some("bench")
-                            || args.iter().any(|s| s == "--release" || s == "-r") =>
+                            || args.iter().any(|s| cargo_release(s)) =>
                         {
                             "release"
                         }

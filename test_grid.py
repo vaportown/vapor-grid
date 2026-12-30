@@ -357,6 +357,32 @@ class Order(unittest.TestCase):
 
 
 class Grouping(unittest.TestCase):
+    def test_release_in_a_short_option_group_reserves_the_release_profile(self):
+        def job(pid, args):
+            key = grid.describe("cargo", args.split())[1]
+            return {"key": key, "mem": 1, "pid": pid, "since": 0}
+
+        clean = job(1, "clean --release")
+        for args, overlaps in (
+            ("build -qr", True),
+            ("build -rq", True),
+            ("build -vvr", True),
+            ("build -qrj2", True),
+            ("build -q -r", True),
+            ("build -qFr", False),
+            ("build -prelease", False),
+            ("build -Fr", False),
+            ("build -qr --target-dir other", False),
+            ("test -- -qr --release", False),
+            ("test -- --profile release", False),
+        ):
+            other = job(2, args)
+            for first, second in ((clean, other), (other, clean)):
+                state = {"running": [first], "waiting": [second]}
+                self.assertEqual(grid.same_key(state, second["pid"], second["key"]), overlaps, args)
+                self.assertEqual(grid.may_start(state, second["pid"], 16, 1), not overlaps, args)
+        self.assertEqual(job(1, "clean -qr")["key"], clean["key"])
+
     def test_clean_reserves_all_profiles_and_keeps_its_place(self):
         def job(pid, args):
             key = grid.describe("cargo", args.split())[1]

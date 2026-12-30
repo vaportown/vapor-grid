@@ -313,6 +313,13 @@ def cargo_target(args, cwd, root):
     return Path(root) / "target"
 
 
+def cargo_release(arg):
+    # Only switches without a value can precede -r. In -qFr, r is a feature.
+    return arg == "--release" or (
+        arg.startswith("-") and arg[1:].lstrip("qvn").startswith("r")
+    )
+
+
 def cargo_key(args, action, cwd, root):
     if action == "install":
         return None
@@ -325,7 +332,7 @@ def cargo_key(args, action, cwd, root):
     cut = args[: args.index("--")] if "--" in args else args
     profile = opt(args, "--profile")
     if profile is None:
-        if action == "bench" or {"--release", "-r"} & set(cut):
+        if action == "bench" or any(map(cargo_release, cut)):
             profile = "release"
         else:
             profile = "*" if action == "clean" else "dev"
