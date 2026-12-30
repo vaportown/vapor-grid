@@ -189,7 +189,13 @@ def remote():
     # A directory lock releases even if the SSH process is killed. No stale lockfile.
     slot = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # Only a contested slot can decline the job. After go the client
+            # treats every byte as command output and trusts the exit status.
+            send("busy")
+            return 0
         if not capacity(base):
             send("busy")
             return 0
@@ -220,16 +226,18 @@ def remote():
         os.close(slot)
 
 
-if __name__ == "__main__":
+def main():
     try:
-        sys.exit(remote())
-    except BlockingIOError:
-        send("busy")
+        return remote()
     except (KeyboardInterrupt, EOFError, BrokenPipeError):
-        sys.exit(130)
+        return 130
     except Exception as exc:
         print(
             "vapor-grid: remote worker stopped (" + type(exc).__name__ + ")",
             file=sys.stderr,
         )
-        sys.exit(125)
+        return 125
+
+
+if __name__ == "__main__":
+    sys.exit(main())

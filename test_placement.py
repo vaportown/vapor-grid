@@ -237,8 +237,14 @@ def run(plan,root):
         select.select([0],[],[],15)
     if mode=='lost': return 255
     return 17
-if mode!='compile': w.execute=run
-sys.exit(w.remote())
+if mode=='spawn_error':
+    def cannot_spawn(*args,**kwargs):
+        import errno
+        with (Path.home()/'attempts').open('a') as f: print('spawn',file=f)
+        raise BlockingIOError(errno.EAGAIN, 'try again')
+    w.subprocess.Popen=cannot_spawn
+elif mode!='compile': w.execute=run
+sys.exit(w.main())
 """
 CLIENT = """
 import os,sys
@@ -449,6 +455,16 @@ final class TwiceTests: XCTestCase {
         self.finish(self.start("lost", "test"), 255)
         self.assertEqual(len(self.marker.read_text().splitlines()), 1)
         self.assertFalse((self.repo / "target").exists())
+
+    def test_spawn_error_after_go_cannot_pass_or_retry(self):
+        out, err = self.finish(self.start("spawn_error", "test"), 125)
+        self.assertIn("starting on the remote Mac", err)
+        self.assertIn("BlockingIOError", err)
+        self.assertNotIn("busy", out)
+        self.assertEqual((self.home / "attempts").read_text().splitlines(), ["spawn"])
+        self.assertFalse(self.marker.exists())
+        self.assertFalse((self.repo / "target").exists())
+        self.assertEqual(list((self.home / "tmp").glob("vapor-grid-*")), [])
 
     def test_unavailable_and_inputs_changed_do_not_run(self):
         for case in ["busy", "changed", "mismatch", "inputs"]:

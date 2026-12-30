@@ -88,6 +88,65 @@ fn path(dir: PathBuf) -> String {
         .to_owned()
 }
 
+// cargo run starts forwarding at its first positional argument, even
+// without --. A test filter does not end Cargo options.
+fn cargo_args(args: &[String]) -> (Option<&str>, Vec<String>) {
+    let mut action = None;
+    let mut options = Vec::new();
+    let mut words = args.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        if matches!(
+            word,
+            "--config"
+                | "--color"
+                | "--manifest-path"
+                | "--message-format"
+                | "--package"
+                | "--bin"
+                | "--example"
+                | "--features"
+                | "--jobs"
+                | "--profile"
+                | "--target"
+                | "--target-dir"
+        ) {
+            options.extend([word.to_owned(), words.next().unwrap_or_default().to_owned()]);
+        } else if word.starts_with("--") {
+            options.push(word.to_owned());
+        } else if let Some(flags) = word.strip_prefix('-').filter(|s| !s.is_empty()) {
+            // Stop at the first switch that takes a value. In -qFr, r is a feature.
+            let mut group = flags.chars();
+            while let Some(flag) = group.next() {
+                match flag {
+                    'r' => options.push("--release".to_owned()),
+                    'C' | 'Z' | 'm' | 'p' | 'F' | 'j' => {
+                        let value = match group.as_str() {
+                            "" => words.next().unwrap_or_default(),
+                            tail => tail.strip_prefix('=').unwrap_or(tail),
+                        };
+                        let name = if flag == 'm' {
+                            "--manifest-path".into()
+                        } else {
+                            format!("-{flag}")
+                        };
+                        options.extend([name, value.to_owned()]);
+                        break;
+                    }
+                    'q' | 'v' | 'n' => (),
+                    _ => break,
+                }
+            }
+        } else if action.is_none() {
+            if !word.starts_with('+') {
+                action = Some(word);
+            }
+        } else if matches!(action, Some("run" | "r")) {
+            break;
+        }
+    }
+    (action, options)
+}
+
 pub fn describe(cmd: &[String], mem: Option<f64>, lane: Option<String>) -> anyhow::Result<Job> {
     let cwd = env::current_dir()?;
     let tool = Path::new(&cmd[0])
@@ -97,6 +156,13 @@ pub fn describe(cmd: &[String], mem: Option<f64>, lane: Option<String>) -> anyho
     #[cfg(windows)]
     let tool = tool.to_lowercase().trim_end_matches(".exe").to_owned();
     let args = cmd[1..].split(|s| s == "--").next().unwrap();
+    let cargo;
+    let (action, args) = if tool == "cargo" {
+        cargo = cargo_args(args);
+        (cargo.0, cargo.1.as_slice())
+    } else {
+        (None, args)
+    };
     let mut key = lane.map(|id| format!("lane:{id}"));
     let cpu = std::thread::available_parallelism().map_or(1, |n| n.get()) as i64;
     let mut jobs = opt(args, &["--jobs", "-j"])
@@ -115,16 +181,6 @@ pub fn describe(cmd: &[String], mem: Option<f64>, lane: Option<String>) -> anyho
     let cost = (1.5 + 0.75 * jobs as f64).min(6.);
     let estimate = match tool.as_ref() {
         "cargo" => {
-            let mut iter = args.iter();
-            let action = loop {
-                match iter.next().map(String::as_str) {
-                    Some("--color" | "--config" | "-C" | "-Z" | "--manifest-path") => {
-                        iter.next();
-                    }
-                    Some(s) if s.starts_with(['-', '+']) => (),
-                    other => break other,
-                }
-            };
             if key.is_none() && action != Some("install") {
                 let start = cwd.join(opt(args, &["-C"]).unwrap_or("."));
                 let manifest = opt(args, &["--manifest-path"]).map(|p| start.join(p));
@@ -135,7 +191,7 @@ pub fn describe(cmd: &[String], mem: Option<f64>, lane: Option<String>) -> anyho
                         Some("bench") => "release",
                         Some(s) => s,
                         None if action == Some("bench")
-                            || args.iter().any(|s| s == "--release" || s == "-r") =>
+                            || args.iter().any(|s| s == "--release") =>
                         {
                             "release"
                         }
