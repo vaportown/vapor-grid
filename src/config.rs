@@ -100,6 +100,14 @@ pub fn name(s: &str, limit: usize) -> bool {
     s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric) && lane(s, limit)
 }
 
+pub fn digest(value: &impl Serialize) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(value).expect("serializable Grid identity"))
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Check {
@@ -154,11 +162,11 @@ impl Check {
         Ok(())
     }
 }
-type Checks = BTreeMap<String, Check>;
+pub type Checks = BTreeMap<String, Check>;
 const LIMIT: u64 = 256 * 1024;
 
-fn read(dir: &Path) -> Result<Checks> {
-    let file = open(&dir.join("checks.json"), false)?;
+pub fn private_bytes(dir: &Path, name: &str) -> Result<Vec<u8>> {
+    let file = open(&dir.join(name), false)?;
     for parent in [dir.parent().unwrap(), dir] {
         let m = parent.symlink_metadata()?;
         ensure!(m.is_dir(), "expected a settings folder");
@@ -166,8 +174,12 @@ fn read(dir: &Path) -> Result<Checks> {
     }
     let mut bytes = vec![];
     file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= LIMIT, "checks.json exceeds 256 KB");
-    let map: Checks = serde_json::from_slice(&bytes)?;
+    ensure!(bytes.len() as u64 <= LIMIT, "{name} exceeds 256 KB");
+    Ok(bytes)
+}
+
+fn read(dir: &Path) -> Result<Checks> {
+    let map: Checks = serde_json::from_slice(&private_bytes(dir, "checks.json")?)?;
     for (id, check) in &map {
         check.validate(id)?;
     }

@@ -148,7 +148,10 @@ fn cargo_args(args: &[String]) -> (Option<&str>, Vec<String>) {
 }
 
 pub fn describe(cmd: &[String], mem: Option<f64>, lane: Option<String>) -> anyhow::Result<Job> {
-    let cwd = env::current_dir()?;
+    Ok(describe_at(cmd, mem, lane, &env::current_dir()?))
+}
+
+pub fn describe_at(cmd: &[String], mem: Option<f64>, lane: Option<String>, cwd: &Path) -> Job {
     let tool = Path::new(&cmd[0])
         .file_name()
         .unwrap_or_default()
@@ -227,9 +230,9 @@ pub fn describe(cmd: &[String], mem: Option<f64>, lane: Option<String>) -> anyho
         }
         _ => 2.,
     };
-    Ok(Job::new(
+    Job::new(
         mem.unwrap_or((estimate * 10.).round_ties_even() / 10.),
         key,
         format!("{tool} in {}", cwd.display()),
-    ))
+    )
 }

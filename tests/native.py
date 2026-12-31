@@ -48,6 +48,21 @@ class Native(unittest.TestCase):
         self.cli("allow", "web", "--", sys.executable, code=2)
         self.assertEqual(set(json.loads(self.settings.read_text())), {"test", "other"})
 
+    def test_disk_and_host_limits(self):
+        command = ["run", "--", sys.executable, "-c", "print('started')"]
+        config = self.settings.with_name("config.json")
+        for invalid in [{"disk_per_job_gib":1}, {"disk_reserve_gib":-1},
+                        {"remote_slots":{"-bad":1}}, {"remote_slots":{"worker":0}},
+                        {"remote_slots":{"worker":33}}]:
+            config.write_text(json.dumps(invalid))
+            self.assertEqual(self.cli(*command, code=2).stdout, "")
+        config.write_text(json.dumps({"disk_reserve_gib":0,"disk_per_job_gib":4294967295}))
+        denied = self.cli(*command, code=75)
+        self.assertIn("disk space", denied.stderr)
+        self.assertEqual(denied.stdout, "")
+        config.write_text(json.dumps({"disk_reserve_gib":0,"remote_slots":{"worker":2}}))
+        self.assertEqual(self.cli(*command).stdout.strip(), "started")
+
     def test_upgrade_running_and_waiting(self):
         for holder, waiter in [(LEGACY, [BINARY]), ([BINARY], LEGACY)]:
             job = ["run", "--lane", "web", "--", sys.executable, "-c"]

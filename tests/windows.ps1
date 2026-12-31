@@ -14,7 +14,7 @@ try {
     }
     & $fixture
     & $fixture
-    if ((vapor-grid --version) -ne 'vapor-grid 2026.12.27+1') { throw 'Wrong installed version' }
+    if ((vapor-grid --version) -ne 'vapor-grid 2026.12.31') { throw 'Wrong installed version' }
 } finally {
     $env:PATH = $oldPath
     Remove-Item -LiteralPath $folder -Recurse -Force

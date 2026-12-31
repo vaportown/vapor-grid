@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "vapor-grid"
-version = "2026.12.27.2"
+version = "2026.12.31"
 description = "Queue terminal commands and run named checks on trusted computers"
 readme = "README.md"
 license = "MIT"
