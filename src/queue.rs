@@ -249,6 +249,20 @@ impl View {
         })
     }
 
+    pub fn local_capacity(&self) -> crate::plan::LocalCapacity {
+        let mut gb = self.capacity.admission_pool();
+        let mut slots = self.disk.as_ref().map_or(u64::MAX, Disk::slots);
+        for job in self.state.running.iter().filter(|j| !j.remote()) {
+            gb -= job.mem;
+            slots = slots.saturating_sub(1);
+        }
+        crate::plan::LocalCapacity {
+            gb,
+            slots,
+            ..Default::default()
+        }
+    }
+
     pub fn refusal(&mut self, job: &Job, host: &str, limits: &Limits) -> Option<&'static str> {
         if host != crate::plan::LOCAL {
             if self.state.same_lane(&job.for_peer(host)) {
@@ -265,13 +279,15 @@ impl View {
         if self.disk.as_ref().is_some_and(|d| !d.fits(&self.state)) {
             return Some("disk");
         }
-        if job.mem > self.capacity.pool || self.capacity.free.is_some_and(|f| job.mem > f) {
+        if job.mem > self.capacity.admission_pool() {
             return Some("memory");
         }
         let mut proposed = job.clone();
         proposed.sample(self.disk.as_ref());
         self.state.waiting.push(proposed);
-        let ok = self.state.may_start(job.pid, self.capacity.pool, now);
+        let ok = self
+            .state
+            .may_start(job.pid, self.capacity.admission_pool(), now);
         self.state.waiting.pop();
         (!ok).then_some("reservations")
     }
@@ -421,13 +437,15 @@ pub fn admit(job: &Job) -> Result<Admission> {
     if capacity.paused {
         return Ok(Admission::Paused);
     }
-    if job.mem > capacity.pool || capacity.free.is_some_and(|f| job.mem > f) {
+    if job.mem > capacity.admission_pool() {
         return Ok(Admission::Busy);
     }
     let disk = limits.disk();
     change(|s| {
         s.sample(job, disk.as_ref());
-        if disk.as_ref().is_none_or(|d| d.fits(s)) && s.may_start(job.pid, capacity.pool, now) {
+        if disk.as_ref().is_none_or(|d| d.fits(s))
+            && s.may_start(job.pid, capacity.admission_pool(), now)
+        {
             s.start(job);
             Admission::Granted
         } else {
@@ -496,7 +514,7 @@ pub fn run(job: Job, cmd: &[String], target: Option<(&str, &Check)>, force: bool
                 && (!expired || (first && limit.is_zero()))
                 && !capacity.paused
                 && disk_ok
-                && s.may_start(job.pid, capacity.pool, now);
+                && s.may_start(job.pid, capacity.admission_pool(), now);
             let probe = target
                 .and_then(|(_, c)| c.host.as_deref())
                 .is_some_and(|host| {
@@ -602,7 +620,7 @@ pub fn status(jobs_only: bool) -> Result<()> {
         println!(
             "{} of {:.2} GB reserved. Local starts {}.",
             running.iter().map(|j| j.mem).sum::<f64>(),
-            c.pool,
+            c.admission_pool(),
             if c.paused {
                 "paused"
             } else {
@@ -725,6 +743,36 @@ mod tests {
         assert!(state.peer_free("west", 2));
         assert!(!state.peer_free("west", 1));
         assert!(!state.running[0].peer.as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn one_reading_of_free_memory_cannot_back_two_reservations() {
+        let mut view = View {
+            original: 0,
+            state: State::default(),
+            capacity: Capacity {
+                pool: 9.6,
+                free: Some(2.0),
+                pressure: Some(0.875),
+                paused: false,
+                load: Some(0.2),
+            },
+            disk: None,
+        };
+        let limits = Limits {
+            pool: 16.,
+            wait: Duration::from_secs(30),
+            settings: Settings::default(),
+        };
+        let first = job(1, 1.5);
+        assert_eq!(view.refusal(&first, "local", &limits), None);
+        view.reserve(&first, "local");
+        assert_eq!(view.local_capacity().gb, 0.5);
+        assert_eq!(
+            view.refusal(&job(2, 1.5), "local", &limits),
+            Some("reservations")
+        );
+        assert_eq!(view.refusal(&job(2, 0.5), "local", &limits), None);
     }
 
     #[test]

@@ -82,6 +82,52 @@ class Native(unittest.TestCase):
                     proc.communicate("\n", timeout=10)
         self.assertIn("No running", self.cli("jobs").stdout)
 
+    @unittest.skipIf(os.name == "nt", "the fake Cargo executable uses a POSIX shell")
+    def test_native_named_clean_blocks_python_wrapper(self):
+        self.named_clean([BINARY], LEGACY)
+
+    @unittest.skipIf(os.name == "nt", "the fake Cargo executable uses a POSIX shell")
+    def test_python_named_clean_blocks_native_run(self):
+        self.named_clean(LEGACY, [BINARY])
+
+    def named_clean(self, owner, waiter):
+        cargo = self.root / "cargo"
+        cargo.write_text('#!/bin/sh\necho "$1"\nif [ "$1" = clean ]; then read ack; fi\n')
+        cargo.chmod(0o700)
+        folder = str(self.root / "target")
+        self.cli("save", "tidy", "--", str(cargo), "clean", "--target-dir", folder)
+        with subprocess.Popen(
+            [*owner, "check", "tidy"], cwd=self.root, env=self.env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        ) as holder:
+            try:
+                self.assertEqual(holder.stdout.readline().strip(), "clean")
+                path = self.state / "state.json"
+                running = json.loads(path.read_bytes())["running"]
+                self.assertEqual(running[0]["key"], "lane:tidy")
+                args = ["check", "--target-dir", folder, "--profile", "custom"]
+                wrap = (["_wrap", "cargo", str(cargo), "--"] if waiter == LEGACY
+                        else ["run", "--", str(cargo)])
+                attempt = subprocess.run(
+                    [*waiter, *wrap, *args],
+                    cwd=self.root, env=self.env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual((attempt.returncode, attempt.stdout), (75, ""), attempt.stderr)
+                self.assertEqual(running[0]["output"], f"cargo:{folder}:*")
+                after, = json.loads(path.read_bytes())["running"]
+                # Re-encoding a fractional Unix timestamp can round its last digit.
+                self.assertAlmostEqual(after.pop("since"), running[0].pop("since"), delta=1e-6)
+                self.assertEqual(after, running[0])
+                # An explicit run lane keeps its documented override.
+                explicit = subprocess.run(
+                    [*waiter, "run", "--lane", "other", "--", str(cargo), *args],
+                    cwd=self.root, env=self.env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual((explicit.returncode, explicit.stdout), (0, "check\n"), explicit.stderr)
+            finally:
+                holder.communicate("\n", timeout=10)
+        self.assertEqual(holder.returncode, 0)
+
     def test_server(self):
         self.prepare()
         cwd = self.peer / "web"

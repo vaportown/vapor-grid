@@ -192,6 +192,68 @@ class Portable(unittest.TestCase):
         self.assertFalse(grid.may_start(state, 3, 10, 4))
         self.assertTrue(grid.may_start(state, 4, 10, 4))
 
+    def test_native_outputs_block_running_and_waiting_conflicts(self):
+        for output, key, blocked in (
+            ("cargo:target:dev", "cargo:target:dev", True),
+            ("cargo:target:*", "cargo:target:custom", True),
+            ("cargo:target:release", "cargo:target:*", True),
+            ("swift:build", "swift:build", True),
+            ("cargo:target:dev", "cargo:target:release", False),
+            ("cargo:target:*", "cargo:other:dev", False),
+            ("cargo:target:*", "lane:explicit", False),
+            (None, "lane:native", True),
+            (None, "cargo:target:dev", False),
+        ):
+            named = dict(pid=2, key="lane:native", output=output, mem=1, since=1)
+            wrapper = dict(pid=3, key=key, mem=1, since=2)
+            # Even a waiter blocked on its named lane reserves the output.
+            busy = dict(pid=1, key="lane:native", mem=1)
+            for running, waiting in (([named], []), ([], [named]), ([busy], [named])):
+                queue = dict(running=running, waiting=[*waiting, wrapper])
+                with self.subTest(output=output, key=key, running=running):
+                    self.assertEqual(grid.may_start(queue, 3, 10, 3), not blocked)
+                    self.assertEqual(grid.same_key(queue, 3, key), blocked)
+
+    def test_native_waiter_reserves_lane_when_output_is_busy(self):
+        state = {
+            "running": [dict(pid=1, mem=1, key="cargo:target:dev")],
+            "waiting": [
+                dict(pid=2, mem=1, key="lane:clean", output="cargo:target:*", since=1),
+                dict(pid=3, mem=1, key="lane:clean", since=2),
+                dict(pid=4, mem=1, key="cargo:target:release", since=2),
+            ],
+        }
+        for job in state["waiting"]:
+            with self.subTest(pid=job["pid"]):
+                self.assertFalse(grid.may_start(state, job["pid"], 10, 3))
+                self.assertTrue(grid.same_key(state, job["pid"], job["key"]))
+                self.assertEqual(
+                    grid.same_key(state, job["pid"], job["key"], remote=True),
+                    job["pid"] != 2,
+                )
+
+    def test_queue_round_trip_preserves_native_reservations(self):
+        self.state.mkdir(mode=0o700)
+        path = self.state / "state.json"
+        job = dict(start=17, managed=True, label="native", since=1, mem=2)
+        rows = {
+            "running": [
+                dict(job, pid=1, key="lane:one", output="cargo:target:*"),
+                dict(job, pid=2, key="lane:two", mem=0, where="remote", peer="host"),
+            ],
+            "waiting": [
+                dict(job, pid=3, key="lane:three", output="swift:build", disk=[1, 2.5])
+            ],
+        }
+        path.write_text(json.dumps(rows))
+        with (
+            mock.patch.object(grid, "STATE", str(self.state)),
+            mock.patch.object(grid, "started", return_value=17),
+            grid.state() as current,
+        ):
+            self.assertEqual(current, rows)
+        self.assertEqual(json.loads(path.read_bytes()), rows)
+
     def test_windows_transfer_error_keeps_child_supervised(self):
         for error, expected in ((PermissionError(), 23), (KeyboardInterrupt(), 130)):
             with (
@@ -395,6 +457,28 @@ class Handoff(unittest.TestCase):
         self.assertEqual(remote.stderr.count("starting check suite on builder"), 1)
         self.assertNotIn("example.txt", (self.state / "log.jsonl").read_text())
 
+    def test_named_peer_can_use_its_own_output_while_local_output_is_busy(self):
+        self.prepare()
+        config = json.loads(self.settings.read_text())
+        config["suite"]["command"] = [
+            str(self.root / "swift"), "test", "--scratch-path", "out"
+        ]
+        self.settings.write_text(json.dumps(config))
+        self.state.mkdir(mode=0o700)
+        path = self.state / "state.json"
+        active = dict(
+            pid=os.getpid(), start=0, key=f"swift:{self.root / 'web/out'}", mem=1
+        )
+        path.write_text(json.dumps(dict(running=[active], waiting=[])))
+        result = self.run_client(VAPOR_GRID_LOAD="0")
+        self.assertEqual(
+            (result.returncode, result.stdout.strip()), (17, "peer hello"), result.stderr
+        )
+        local, remote = json.loads(path.read_bytes())["running"]
+        self.assertEqual(local, active)
+        self.assertEqual((remote["where"], remote["key"]), ("remote", "lane:suite"))
+        self.assertIsNone(remote.get("output"))
+
     def test_no_local_replay_after_lost_output(self):
         self.prepare()
         result = self.run_client(mode="lost")
@@ -439,6 +523,11 @@ class Handoff(unittest.TestCase):
 
     def test_no_start_without_final_confirmation(self):
         self.prepare()
+        config = json.loads(self.remote.read_text())
+        config["suite"]["command"] = [
+            str(self.peer / "cargo"), "clean", "--target-dir", "out"
+        ]
+        self.remote.write_text(json.dumps(config))
         revision = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], env=self.env, cwd=self.root / "web", text=True
         ).strip()
@@ -453,6 +542,9 @@ class Handoff(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(result.stdout.strip(), "prepared")
+        job, = json.loads((self.peer / "peer-state/state.json").read_bytes())["running"]
+        self.assertEqual(job["key"], "lane:suite")
+        self.assertEqual(job.get("output"), f"cargo:{self.peer / 'web/out'}:*")
 
     def test_linux_birth_uses_the_last_parenthesis(self):
         fields = [b"S"] + [b"0"] * 18 + [b"137", b"6"]

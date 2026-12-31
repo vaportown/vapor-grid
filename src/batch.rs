@@ -162,6 +162,7 @@ impl Selection {
     ) -> Result<(Vec<Step>, Vec<serde_json::Value>)> {
         let root = self.checks[&self.batch.jobs[0].check].path()?;
         let mut view = queue::View::read(limits, &root)?;
+        state.local = view.local_capacity();
         let mut blocked = Vec::new();
         let mut proposals = Map::new();
         for j in &self.batch.jobs {
@@ -184,7 +185,8 @@ impl Selection {
                         .push(serde_json::json!({"check":j.check,"target":host,"reason":reason}));
                 }
             }
-            proposals.insert(j.check.as_str(), job);
+            state.local.requests.insert(j.check.clone(), job.mem);
+            proposals.insert(j.check.as_str(), (job, &j.on));
         }
         // A pair can fit separately but fail together. Reserve the proposed
         // first wave in memory, then move any conflicts to another candidate.
@@ -193,8 +195,18 @@ impl Selection {
             view.reset();
             let steps = self.batch.plan(state)?;
             let mut changed = false;
-            for step in steps.iter().take_while(|s| s.start_ms == 0) {
-                let job = &proposals[step.check.as_str()];
+            let mut wave: Vec<_> = steps.iter().take_while(|s| s.start_ms == 0).collect();
+            // If outputs or earlier waiters rule out a combination, keep the
+            // destination for the job with the fewest alternatives.
+            wave.sort_by_cached_key(|s| {
+                proposals[s.check.as_str()]
+                    .1
+                    .keys()
+                    .filter(|host| !state.blocked.contains(&(s.check.clone(), (*host).clone())))
+                    .count()
+            });
+            for step in wave {
+                let job = &proposals[step.check.as_str()].0;
                 if let Some(reason) = view.refusal(job, &step.target, limits) {
                     state
                         .blocked

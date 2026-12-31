@@ -271,6 +271,30 @@ class Batch(unittest.TestCase):
         matrix(2, dict(work, cases=work["cases"] * 2), 2)
         self.assertEqual(len(json.loads(matrix(9))["include"]), 5)
 
+    def test_keep_the_only_fitting_slot_for_the_pinned_job(self):
+        self.check("flex", mem=0.6)
+        self.check("pinned", mem=0.6)
+
+        def plan(peer_ms):
+            self.batch(
+                [
+                    dict(check="flex", on={"local": 1000, "builder": peer_ms}),
+                    dict(check="pinned", on={"local": 500}),
+                ],
+                slots={"local": 2},
+            )
+            p = json.loads(self.cli("plan", "sample", VAPOR_GRID_POOL_GB="1")[0])
+            self.assertTrue(p["complete"], p)
+            return {step["check"]: step for step in p["steps"]}
+
+        together = plan(1100)
+        self.assertEqual(together["flex"]["target"], "builder")
+        self.assertEqual(together["pinned"]["target"], "local")
+        self.assertEqual(max(s["finish_ms"] for s in together.values()), 1100)
+        waiting = plan(3000)
+        self.assertEqual(waiting["flex"]["target"], "local")
+        self.assertEqual(max(s["finish_ms"] for s in waiting.values()), 1500)
+
     def test_one_available_reservation_and_another_destination(self):
         self.check("one", mem=0.6)
         self.check("two", mem=0.6)
@@ -285,8 +309,8 @@ class Batch(unittest.TestCase):
         self.assertCountEqual([s["target"] for s in plan()["steps"]], ["local", "builder"])
         self.batch([dict(check="one"), dict(check="two")], slots={"local": 2})
         p = plan()
-        self.assertEqual(len(p["steps"]), 1)
-        self.assertEqual(p["blocked"][0]["reason"], "reservations")
+        self.assertTrue(p["complete"])
+        self.assertEqual([s["start_ms"] for s in p["steps"]], [0, 1000])
         self.cli("batch", "sample", VAPOR_GRID_POOL_GB="1")
         self.assertCountEqual(self.marker.read_text().splitlines(), ["one", "two"])
         self.assertEqual(

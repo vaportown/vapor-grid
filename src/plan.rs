@@ -59,6 +59,42 @@ pub struct Snapshot {
     pub blocked: Set<(String, String)>,
     pub lanes: Map<String, String>,
     pub estimates: Map<(String, String), u64>,
+    pub local: LocalCapacity,
+}
+
+/// Resources available after other processes' reservations. Unlike a fixed
+/// slot count, two small jobs may fit where a small and a large job cannot.
+#[derive(Default)]
+pub struct LocalCapacity {
+    pub gb: f64,
+    pub slots: u64,
+    pub requests: Map<String, f64>,
+}
+
+impl LocalCapacity {
+    fn earliest(&self, prior: &[Step], id: &str, host: &str, mut at: u64) -> u64 {
+        if host != LOCAL || self.requests.is_empty() {
+            return at;
+        }
+        // Earlier decisions occupy their resources until completion. Allow
+        // waiting for those releases to compete with a slower destination.
+        loop {
+            let mut gb = self.requests[id];
+            let mut count = 1;
+            let mut next = u64::MAX;
+            for step in prior {
+                if step.target == LOCAL && step.finish_ms > at {
+                    gb += self.requests[&step.check];
+                    count += 1;
+                    next = next.min(step.finish_ms);
+                }
+            }
+            if next == u64::MAX || (gb <= self.gb && count <= self.slots) {
+                return at;
+            }
+            at = next;
+        }
+    }
 }
 
 type Choices<'a> = (&'a Task, Vec<(&'a str, u64)>, u64);
@@ -72,6 +108,7 @@ struct Search<'a> {
     finish: Map<&'a str, u64>,
     choices: Vec<Choices<'a>>,
     lane_of: &'a Map<String, String>,
+    local: &'a LocalCapacity,
     remaining: usize,
     best: Vec<Step>,
     bound: u64,
@@ -114,7 +151,9 @@ impl Search<'_> {
                     .enumerate()
                     .min_by_key(|(_, s)| **s)
                     .unwrap();
-                let start = ready.max(free);
+                let start = self
+                    .local
+                    .earliest(partial, &job.check, host, ready.max(free));
                 // Every schedule has a chronological order. Simultaneous starts
                 // commute, so visit those in name order only.
                 if start + ms >= self.bound
@@ -291,6 +330,7 @@ impl Batch {
                     finish: finish.clone(),
                     choices: tasks.clone(),
                     lane_of: &state.lanes,
+                    local: &state.local,
                     remaining: 12_000,
                     best: Vec::new(),
                     bound: u64::MAX,
@@ -318,7 +358,7 @@ impl Batch {
                     .iter()
                     .filter_map(|&(h, ms)| {
                         let (k, &free) = slots[h].iter().enumerate().min_by_key(|(_, v)| **v)?;
-                        let begin = ready.max(free);
+                        let begin = state.local.earliest(&steps, &j.check, h, ready.max(free));
                         Some((begin + ms, h != LOCAL, begin, h, k))
                     })
                     .min()

@@ -177,21 +177,25 @@ def accept(reserve, launch):
     if not check or not check.accept or revision(check) != expected:
         print("inputs", flush=True)
         return 1
+    os.chdir(check.cwd)
     try:
-        reserve(*check.reservation(), once=True)
+        reserve(*check.reservation(), once=True, named_command=check.command)
     except SystemExit:
         print("busy", flush=True)
         return 75
     print("prepared", flush=True)
     if read_line(0, time.monotonic() + 15) != "go":
         return 1
-    if configured().get(name) != check or revision(check) != expected:
+    if (
+        configured().get(name) != check
+        or revision(check) != expected
+        or not check.cwd.samefile(".")
+    ):
         print(
             "vapor-grid: remote checkout or check changed before launch",
             file=sys.stderr,
         )
         return 1
-    os.chdir(check.cwd)
     os.environ["VAPOR_GRID_HELD"] = str(os.getpid())
     with open(os.devnull, "rb") as empty:
         os.dup2(empty.fileno(), 0)

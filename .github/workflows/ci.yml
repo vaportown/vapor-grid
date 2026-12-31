@@ -48,9 +48,15 @@ jobs:
       - name: Check the queue and SSH handoff on macOS
         run: |
           ./grid.py status
-          ./grid.py run -- /usr/bin/true
-          /opt/homebrew/bin/python3 -ISB -m unittest discover -p test_grid.py -v
-          /opt/homebrew/bin/python3 -ISB -m unittest discover -p test_placement.py -v
+          # Wait for live admission while the fixture suites use isolated queues.
+          # Collect every result, including a nonzero exit from the background job.
+          ./grid.py run -- /usr/bin/true &
+          smoke=$!
+          failed=0
+          /opt/homebrew/bin/python3 -ISB -m unittest discover -p test_grid.py -v || failed=1
+          /opt/homebrew/bin/python3 -ISB -m unittest discover -p test_placement.py -v || failed=1
+          wait "$smoke" || failed=1
+          exit "$failed"
 
   native:
     name: Rust on ${{ matrix.target }}
