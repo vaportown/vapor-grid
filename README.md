@@ -86,6 +86,93 @@ vapor-grid check web
 
 The default lane is the check name. The default estimate is 2 GB. Add `--mem 1` or `--lane shared` before `--` to change either. Grid stores arguments in `~/.config/vapor-grid/checks.json` outside your checkout. Repeating a setup command keeps the same entry. To change or remove a name, edit the file. Keep it writable only by you.
 
+## Distribute a batch
+
+Use the native Grid executable to start independent checks together. In a clean Grid checkout with Homebrew or downloaded Grid on your path, save these three commands.
+
+```sh
+vapor-grid save portable -- python3 -ISB -m unittest discover -p test_portable.py
+vapor-grid save rust --mem 4 -- cargo test --locked
+vapor-grid save lint --mem 4 -- cargo clippy --locked --all-targets -- -D warnings
+```
+
+Add a batch to `~/.config/vapor-grid/batches.json`. Keep this file and the config folder writable only by you. Each check must have the same Git root. Each number in `on` estimates milliseconds from starting that placement to getting its result.
+
+```json
+{
+  "review": {
+    "slots": {"local": 2},
+    "jobs": [
+      {"check": "portable", "on": {"local": 12000}},
+      {"check": "rust", "on": {"local": 8000}},
+      {"check": "lint", "needs": ["rust"], "on": {"local": 5000}}
+    ]
+  }
+}
+```
+
+```sh
+vapor-grid plan
+vapor-grid plan review
+vapor-grid batch review
+vapor-grid history review
+```
+
+The preview reads the queue and local capacity without contacting a peer or GitHub. It shows the steps Grid can place and the destinations it has ruled out. Two local slots let the portable suite overlap Cargo. Named checks keep their lane and any Cargo, Swift, or Xcode output reservation Grid can identify. Use the same lane for scripts that write the same files. Prerequisites enforce ordering only. Grid does not transfer build products.
+
+To offer the portable suite to a [prepared server](#use-a-linux-server-or-vps), approve the same name and exact command there with `vapor-grid allow`. Use native Grid 2026.12.31 or later on both computers. Change that check’s `on` to `{"local": 12000, "builder": 9000}`. Each key other than `local` authorizes the SSH alias for that check. The receiver checks the approved arguments and clean Git revision before launch and again after a successful command. Use `VAPOR_GRID_LOCAL=1` to prevent SSH and Actions access.
+
+Grid compares predicted finish times, including prerequisites, busy slots, and lanes. It tries alternative schedules on small graphs and plans again when a check finishes or a destination declines. The starting estimates give way to the median of up to nine successful timings from the past week once a placement has three samples. The private history keeps up to 1,024 measurements without command output. A failed check stops new launches. Exit 75 means work could not start in time or a watched run is pending. Exit 255 calls for inspecting the original job before retrying.
+
+To let two terminals wait on the same live batch, add `"share": true` and a versioned `"environment": "toolchain-7"` to the batch. Use this only for repeatable checks whose inputs are fixed by the checkout, command, and declared environment. Update the name when dependencies or remote tools change. Grid compares the approved batch, revision, direct executables, and restricted environment. Followers get the exit status. Only the leader streams output. A later invocation runs again. Leave sharing off for independent verification gates.
+
+## Split tests across CI runners
+
+In this checkout, build Grid and preview the two partitions used by the [Linux CI jobs](.github/workflows/ci.yml).
+
+```sh
+cargo build --locked
+grid="$PWD/target/debug/vapor-grid"
+work=$(python3 -ISB tests/topology.py inventory)
+printf '%s\n' "$work" | "$grid" matrix 2
+```
+
+The input has a full Git `revision`, an optional `context` such as `linux-123-1` for the platform, run, and attempt, and a `cases` array of objects such as `{"id":"graph-0","ms":40}`. Use unique case names and positive durations. `matrix` returns a GitHub Actions `include` list with up to 256 shards. It sorts long cases first and searches for a shorter split for inventories with up to ten cases.
+
+Run each shard in a clean checkout. This example sends the first partition’s case names to a test driver as separate arguments.
+
+```sh
+printf '%s\n' "$work" | "$grid" shard 2 1 -- python3 -ISB tests/topology.py "$grid"
+```
+
+The driver prints `grid-case ok ID` after each passing case and exits successfully only if its tests pass. Grid sends test diagnostics to stderr and writes one JSON receipt on stdout. Keep generated files outside the checkout. Pass the trusted inventory and all receipts as `{"work": ..., "receipts": [...]}` to `vapor-grid verify 2` on stdin. It rejects missing, repeated, skipped, misplaced, or failed cases, a different plan, and a different revision. Receipts check coverage. The workflow remains responsible for the runner, test driver, and artifact provenance.
+
+## Join a GitHub Actions run
+
+With the [GitHub CLI](https://cli.github.com/manual/gh_api) on your path, select a push run for the clean checkout and name the jobs to require.
+
+```sh
+vapor-grid actions OWNER/REPO ci.yml RUN_ID ATTEMPT "Linux tests"
+```
+
+Grid reads GitHub.com with the CLI’s access. It checks the Git origin, repository, workflow, push revision, [current attempt](https://docs.github.com/en/rest/actions/workflow-runs), and [job results](https://docs.github.com/en/rest/actions/workflow-jobs). Omit the names to require every job. The workflow must succeed and each selected job must pass exactly once. A pull request may test a merge commit, so this command accepts push runs only.
+
+To let the `review` batch join an active push, add this field to that batch.
+
+```json
+{
+  "actions": {
+    "repo": "vaportown/vapor-grid",
+    "workflow": "ci.yml",
+    "checks": {"portable": ["Queue and check handoff on ubuntu-24.04"]}
+  }
+}
+```
+
+Map only independent checks that the named jobs cover. Checks with prerequisites, dependents, or individual case reports run separately. Grid joins a single matching active run, checks its identity again after local work, and never treats a previous completion as a fresh batch. Without a match it can run the saved checks. Grid never uploads a checkout, dispatches a workflow, or registers a runner through this interface.
+
+Use each repository’s own workflow and [eligible standard runners](https://docs.github.com/en/billing/concepts/product-billing/github-actions) for its software. A provider such as Cloudflare can supply Linux runners through an approved workflow. The provider controls admission and billing. A runner label gives no cost guarantee.
+
 ## Use a Linux server or VPS
 
 Use a server you trust and a dedicated account without root privileges. A check runs with that account’s access to files and tools. Grid uses SSH and needs no other listening port, cloud API, or daemon. For a one-off command without a queue, use `ssh builder hostname`.
@@ -162,11 +249,15 @@ Grid tries local capacity first. A busy Mac can send Cargo check, Clippy, Cargo 
 
 Grid sends selected tracked paths with their working bytes, including uncommitted edits. The [selection rules](placement.py) omit paths outside conventional package layouts. An untracked, non-ignored file blocks transfer. Ignored inputs, Git history, local caches, and local credentials outside the selected files are absent. File names cannot identify every secret. Keep projects with private inputs, custom toolchains, or machine-specific dependencies local.
 
+For a reviewed Cargo text fixture outside the selected paths, replace the project’s tool array with an object containing `"tools": ["cargo"]` and `"cargo_inputs_sha256"`. Map each relative path in that object to its lowercase SHA-256 digest. For example, use `shasum -a 256 docs/input.txt` after reading the file. The pinned bytes must match the Git index and the working file. A changed pin, unsupported include, excluded path, or inherited Cargo configuration keeps the check local. A build script can read inputs the filter cannot detect. Use a prepared checkout for such projects.
+
 ## When a command waits
 
 On Linux and Windows, the default pool is at most 20 GB or the computer’s memory, whichever is smaller. On macOS, the default is 20 GB. Grid reduces this pool as memory or CPU pressure rises. It pauses local starts when compressed memory exceeds 40% on macOS, available memory falls below 10% on Linux or Windows, sustained load reaches twice the core count on macOS or Linux, or a required reading is missing. Set `pool_gb` and `max_wait` in `~/.config/vapor-grid/config.json` to change the pool and the wait in seconds.
 
 If no slot opens within 900 seconds by default, Grid reports that the job did not start and exits 75. The wait for `swiftc` is capped at 120 seconds. Once Grid commits a remote job, a lost SSH connection can leave its outcome unknown. Check the remote host before retrying. Grid does not replay that command.
+
+The native queue accepts `"disk_reserve_gib": 20` and `"disk_per_job_gib": 4` in the same file. At 28 GiB free, that example admits at most two local jobs. The default leaves disk limits unset. Each SSH alias has one outgoing slot by default. To use two on a particular alias, set `"remote_slots": {"builder": 2}` and allow two slots in the batch as well. The receiver makes its own admission decision.
 
 ## Build the Rust executable
 
@@ -204,6 +295,8 @@ Use the native executable in the portable tests. On Windows, append `.exe` to th
 cargo test --locked
 cargo build --locked
 python -ISB tests/native.py target/debug/vapor-grid
+python -ISB tests/batch.py target/debug/vapor-grid
+python -ISB tests/actions.py target/debug/vapor-grid
 ```
 
 On Linux and macOS, run `python -IB tests/loopback.py target/debug/vapor-grid` with AsyncSSH installed to exercise OpenSSH, an isolated installer fixture, and a dropped connection. On all three operating systems, exercise the Python compatibility path with the same queue tests.

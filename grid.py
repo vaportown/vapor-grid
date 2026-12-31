@@ -181,9 +181,16 @@ class Reservations:
         self.targets = set()
         self.whole = set()
         for job in running:
-            self.reserve(job["key"])
+            self.reserve(job["key"], job.get("output"))
 
-    def reserve(self, key):
+    def reserve(self, key, output=None):
+        # A named check keeps its lane and its output. Reserve both
+        # even when one is busy, so a later waiter cannot jump the queue.
+        lane_free = self.reserve_key(key)
+        output_free = self.reserve_key(output)
+        return lane_free and output_free
+
+    def reserve_key(self, key):
         """Return whether the lane was free. Blocked waiters also keep their place."""
         if not key:
             return True
@@ -207,7 +214,7 @@ def may_start(s, pid, pool, now):
     busy = any(j.get("where") != "remote" for j in s["running"])
     reservations = Reservations(s["running"])
     for j in s["waiting"]:
-        if not reservations.reserve(j["key"]):
+        if not reservations.reserve(j["key"], j.get("output")):
             if j["pid"] == pid:
                 return False
             continue
@@ -389,6 +396,13 @@ def describe(tool, args, *, lane=None):
     return 2.0, None, f"{tool} in {cwd}"
 
 
+def describe_command(command, *, lane=None):
+    tool = os.path.basename(command[0])
+    if native.WINDOWS:
+        tool = tool.lower().removesuffix(".exe")
+    return describe(tool, command[1:], lane=lane)
+
+
 def say(t):
     try:
         print("vapor-grid: " + t, file=sys.stderr, flush=True)
@@ -425,15 +439,14 @@ def blocked(pressure, load):
     return None
 
 
-def same_key(s, pid, key):
-    if not key:
-        return False
+def same_key(s, pid, key, *, remote=False):
     reservations = Reservations(s["running"])
     for j in s["waiting"]:
         if j["pid"] == pid:
-            return not reservations.reserve(key)
-        reservations.reserve(j["key"])
-    return True
+            # The receiver reserves its own output. The lane spans both hosts.
+            return not reservations.reserve(key, None if remote else j.get("output"))
+        reservations.reserve(j["key"], j.get("output"))
+    return bool(key)
 
 
 @contextlib.contextmanager
@@ -457,15 +470,15 @@ def dispatch(target, job, began, deadline):
         with state() as s:
             if (
                 time.monotonic() >= deadline
-                or same_key(s, me, key)
+                or same_key(s, me, key, remote=True)
                 or any(j.get("where") == "remote" for j in s["running"])
                 or not any(j["pid"] == me for j in s["waiting"])
             ):
                 return False
             s["waiting"] = [j for j in s["waiting"] if j["pid"] != me]
-            s["running"].append(
-                {**job, "mem": 0, "where": "remote", "since": time.time()}
-            )
+            remote = {**job, "mem": 0, "where": "remote", "since": time.time()}
+            remote.pop("output", None)
+            s["running"].append(remote)
         say(
             f"starting check {target.name} on {target.host}"
             if isinstance(target, checks.Check)
@@ -496,7 +509,7 @@ def dispatch(target, job, began, deadline):
         return reason
 
 
-def wait_turn(mem, key, label, candidate=None, *, once=False):
+def wait_turn(mem, key, label, candidate=None, *, once=False, named_command=None):
     me, began = os.getpid(), time.time()
     job = {
         "pid": me,
@@ -507,6 +520,10 @@ def wait_turn(mem, key, label, candidate=None, *, once=False):
         "since": began,
         "managed": True,
     }
+    if named_command:
+        _, output, _ = describe_command(named_command)
+        if output:
+            job["output"] = output
     limit, noted = config()["max_wait"], None
     if not math.isfinite(limit) or limit < 0 or not math.isfinite(mem) or mem <= 0:
         raise ValueError
@@ -537,7 +554,7 @@ def wait_turn(mem, key, label, candidate=None, *, once=False):
                 and not hot
                 and may_start(s, me, pool, now)
             )
-            can_probe = not same_key(s, me, key)
+            can_probe = not same_key(s, me, key, remote=True)
             if go or expired:
                 s["waiting"] = [j for j in s["waiting"] if j["pid"] != me]
             if go:
@@ -575,10 +592,12 @@ def wait_turn(mem, key, label, candidate=None, *, once=False):
             first = noted is None
             noted = now
             used = sum(j["mem"] for j in running)
-            same = not Reservations(running).reserve(key)
+            reservations = Reservations(running)
+            key_busy = not reservations.reserve_key(key)
+            same = key_busy or not reservations.reserve_key(job.get("output"))
             why = (
                 f"the {key[5:]} lane is busy"
-                if same and key.startswith("lane:")
+                if key_busy and key.startswith("lane:")
                 else "another build is using the same target folder"
                 if same
                 else f"needs {mem:g} GB, {used:g} of {pool:g} GB reserved"
@@ -657,7 +676,7 @@ def launch(cmd, reserved=False):
         sys.exit(127 if e.errno == errno.ENOENT else 126)
 
 
-def queue(cmd, get, candidate=None):
+def queue(cmd, get, candidate=None, *, named=False):
     reserved = False
     held = os.environ.get("VAPOR_GRID_HELD", "")
     if (
@@ -665,7 +684,7 @@ def queue(cmd, get, candidate=None):
         and os.environ.get("VAPOR_GRID") != "0"
     ):
         try:
-            wait_turn(*get(), candidate)
+            wait_turn(*get(), candidate, named_command=cmd if named else None)
             reserved = True
             os.environ["VAPOR_GRID_HELD"] = str(os.getpid())
         except Exception as e:
@@ -776,7 +795,7 @@ def named(args):
         return 2
     os.chdir(check.cwd)
     remote = check.host and os.environ.get("VAPOR_GRID_LOCAL") != "1"
-    return queue(check.command, check.reservation, check if remote else None)
+    return queue(check.command, check.reservation, check if remote else None, named=True)
 
 
 def standard_tool(tool):
@@ -851,10 +870,7 @@ def main(a):
             )
 
             def reservation():
-                tool = os.path.basename(a[0])
-                if native.WINDOWS:
-                    tool = tool.lower().removesuffix(".exe")
-                estimate, key, label = describe(tool, a[1:], lane=lane)
+                estimate, key, label = describe_command(a, lane=lane)
                 return mem or estimate, "lane:" + lane if lane else key, label
 
             return queue(a, reservation, candidate)

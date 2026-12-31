@@ -1,7 +1,7 @@
 # Install for this Windows user and expose the program in this terminal.
 & {
     $ErrorActionPreference = 'Stop'
-    $version = '2026.12.27+1'
+    $version = '2026.12.31'
     $base = "https://github.com/vaportown/vapor-grid/releases/download/v$version"
     $name = 'vapor-grid-x86_64-pc-windows-msvc.exe'
     $dir = Join-Path $HOME '.local\bin'

@@ -15,7 +15,18 @@ use std::{
 
 const SECOND: Duration = Duration::from_secs(1);
 
-struct Transport(Child);
+#[derive(Debug)]
+pub struct Paused;
+
+impl std::fmt::Display for Paused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the computer paused new starts under pressure")
+    }
+}
+
+impl std::error::Error for Paused {}
+
+pub(crate) struct Transport(pub(crate) Child);
 impl Drop for Transport {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -23,14 +34,14 @@ impl Drop for Transport {
     }
 }
 
-fn valid_revision(rev: &str) -> bool {
+pub fn valid_revision(rev: &str) -> bool {
     matches!(rev.len(), 40 | 64)
         && rev
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-fn bounded<T: Send + 'static>(
+pub(crate) fn bounded<T: Send + 'static>(
     deadline: Instant,
     run: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
@@ -43,18 +54,28 @@ fn bounded<T: Send + 'static>(
 }
 
 fn revision(check: &Check) -> Result<String> {
+    revision_at(&check.path()?)
+}
+
+pub fn revision_at(path: &std::path::Path) -> Result<String> {
     ensure!(
-        !env::vars_os().any(|(k, _)| k.as_encoded_bytes().starts_with(b"GIT_")),
+        !env::vars_os().any(|(k, _)| k.as_encoded_bytes().starts_with(b"GIT_")
+            && k != "GIT_PAGER"
+            && k != "GIT_TERMINAL_PROMPT"),
         "unset Git environment overrides before connecting"
     );
-    let path = check.path()?;
     let deadline = Instant::now() + 8 * SECOND;
     let query = |args: &[&str]| -> Result<String> {
         let mut git = Transport(
             Command::new("git")
-                .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
+                .args([
+                    "--no-pager",
+                    "--no-optional-locks",
+                    "-c",
+                    "core.fsmonitor=false",
+                ])
                 .args(args)
-                .current_dir(&path)
+                .current_dir(path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -109,7 +130,7 @@ fn line<R: Read + Send + 'static>(mut reader: R, deadline: Instant) -> Result<(R
     bounded(deadline, move || {
         let mut bytes = vec![];
         let mut byte = [0];
-        for _ in 0..192 {
+        for _ in 0..256 {
             reader.read_exact(&mut byte)?;
             if byte[0] == b'\n' {
                 if bytes.last() == Some(&b'\r') {
@@ -124,16 +145,18 @@ fn line<R: Read + Send + 'static>(mut reader: R, deadline: Instant) -> Result<(R
     })
 }
 
-fn request(s: &str) -> Result<(&str, &str)> {
+fn request(s: &str) -> Result<(&str, &str, Option<&str>)> {
     let fields: Vec<_> = s.split_ascii_whitespace().collect();
+    let signature = match fields.as_slice() {
+        ["grid1", _, _] => None,
+        ["grid2", _, _, sign] if sign.len() == 64 && valid_revision(sign) => Some(*sign),
+        _ => bail!("expected a Grid check and Git revision"),
+    };
     ensure!(
-        fields.len() == 3
-            && fields[0] == "grid1"
-            && config::name(fields[1], 80)
-            && valid_revision(fields[2]),
+        config::name(fields[1], 80) && valid_revision(fields[2]),
         "expected a Grid check name and Git revision"
     );
-    Ok((fields[1], fields[2]))
+    Ok((fields[1], fields[2], signature))
 }
 
 fn reply(value: &str) -> Result<()> {
@@ -145,13 +168,15 @@ fn reply(value: &str) -> Result<()> {
 
 pub fn accept() -> Result<i32> {
     let (input, message) = line(io::stdin(), Instant::now() + 20 * SECOND)?;
-    let (id, expected) = request(&message)?;
+    let (id, expected, signature) = request(&message)?;
     let Some(check) = config::checks()?.remove(id).filter(|c| c.accept) else {
         reply("inputs")?;
         eprintln!("vapor-grid: this server has not approved {id}");
         return Ok(1);
     };
-    if revision(&check).as_deref().ok() != Some(expected) {
+    if signature.is_some_and(|s| s != config::digest(&check.command))
+        || revision(&check).as_deref().ok() != Some(expected)
+    {
         reply("inputs")?;
         eprintln!(
             "vapor-grid: check Git and the server checkout. Expected a clean root at {expected}."
@@ -164,8 +189,13 @@ pub fn accept() -> Result<i32> {
         eprintln!("vapor-grid: the saved command is missing on the server's SSH path");
         return Ok(1);
     }
-    if !queue::admit(&Job::named(id, &check)?)? {
-        reply("busy")?;
+    let admission = queue::admit(&Job::named(id, &check)?)?;
+    if admission != queue::Admission::Granted {
+        if signature.is_some() && admission == queue::Admission::Paused {
+            reply("paused")?;
+        } else {
+            reply("busy")?;
+        }
         return Ok(75);
     }
     reply("prepared")?;
@@ -178,6 +208,20 @@ pub fn accept() -> Result<i32> {
         "remote check or checkout changed before launch"
     );
     env::set_current_dir(check.path()?)?;
+    if signature.is_some() {
+        let Some(mut child) = crate::program(&check.command, true, true)? else {
+            return Ok(127);
+        };
+        reply("starting")?;
+        let code = queue::spawn(&mut child, true)?;
+        if code == 0 {
+            ensure!(
+                config::checks()?.get(id) == Some(&check) && revision(&check)? == expected,
+                "remote check or checkout changed during execution"
+            );
+        }
+        return Ok(code);
+    }
     launch(&check.command, true, true)
 }
 
@@ -228,12 +272,18 @@ pub fn setup(host: &str) -> Result<i32> {
     Ok(remote.0.wait()?.code().unwrap_or(1))
 }
 
-fn prepare(id: &str, c: &Check, deadline: Instant) -> Result<(Transport, ChildStdout)> {
-    let host = c
-        .host
-        .as_deref()
-        .context("save a host with vapor-grid connect")?;
+fn prepare(
+    id: &str,
+    c: &Check,
+    host: &str,
+    expected: Option<&str>,
+    deadline: Instant,
+) -> Result<(Transport, ChildStdout)> {
     let head = revision(c)?;
+    ensure!(
+        expected.is_none_or(|rev| rev == head),
+        "the requested revision changed"
+    );
     // Fixed remote commands only. Older installations use PATH. A dedicated
     // Linux account may have no profile in a noninteractive SSH session.
     const POSIX: &str = r#"if command -v vapor-grid >/dev/null 2>&1; then exec vapor-grid _peer; else exec "$HOME/.local/bin/vapor-grid" _peer; fi"#;
@@ -246,7 +296,12 @@ fn prepare(id: &str, c: &Check, deadline: Instant) -> Result<(Transport, ChildSt
                 .stdout(Stdio::piped())
                 .spawn()?,
         );
-        writeln!(proc.0.stdin.as_mut().unwrap(), "grid1 {id} {head}")?;
+        let input = proc.0.stdin.as_mut().unwrap();
+        if expected.is_some() {
+            writeln!(input, "grid2 {id} {head} {}", config::digest(&c.command))?;
+        } else {
+            writeln!(input, "grid1 {id} {head}")?;
+        }
         let result = line(
             proc.0.stdout.take().unwrap(),
             deadline.min(Instant::now() + 20 * SECOND),
@@ -265,6 +320,7 @@ fn prepare(id: &str, c: &Check, deadline: Instant) -> Result<(Transport, ChildSt
         };
         match reply.as_str() {
             "prepared" => {}
+            "paused" if expected.is_some() => bail!(Paused),
             "busy" => bail!(
                 "{host} is busy or lacks space for this reservation. Check vapor-grid status there"
             ),
@@ -283,7 +339,11 @@ fn prepare(id: &str, c: &Check, deadline: Instant) -> Result<(Transport, ChildSt
 }
 
 pub fn probe(id: &str, c: &Check) -> Result<()> {
-    let (mut proc, _stdout) = prepare(id, c, Instant::now() + 25 * SECOND)?;
+    let host = c
+        .host
+        .as_deref()
+        .context("save a host with vapor-grid connect")?;
+    let (mut proc, _stdout) = prepare(id, c, host, None, Instant::now() + 25 * SECOND)?;
     proc.0.stdin.take().unwrap().write_all(b"stop\n")?;
     Ok(())
 }
@@ -291,21 +351,30 @@ pub fn probe(id: &str, c: &Check) -> Result<()> {
 pub fn attempt(
     id: &str,
     c: &Check,
+    host: &str,
+    expected: Option<&str>,
     deadline: Instant,
     commit: impl FnOnce() -> Result<bool>,
 ) -> Result<i32> {
-    let (mut proc, mut stdout) = prepare(id, c, deadline)?;
+    let (mut proc, stdout) = prepare(id, c, host, expected, deadline)?;
     ensure!(
         config::checks()?.get(id) == Some(c) && commit()?,
         "check changed or lane is busy"
     );
-    eprintln!(
-        "vapor-grid: starting check {id} on {}",
-        c.host.as_deref().unwrap()
-    );
+    eprintln!("vapor-grid: starting check {id} on {host}");
     // Never propagate a transport error back into the local queue after go.
-    let mut run = || -> io::Result<i32> {
+    let run = || -> Result<i32> {
         proc.0.stdin.take().unwrap().write_all(b"go\n")?;
+        let mut stdout = if expected.is_some() {
+            let (stream, header) = line(stdout, Instant::now() + 15 * SECOND)?;
+            ensure!(
+                header == "starting",
+                "missing remote launch acknowledgement"
+            );
+            stream
+        } else {
+            stdout
+        };
         io::copy(&mut stdout, &mut io::stdout().lock())?;
         Ok(proc.0.wait()?.code().unwrap_or(255))
     };
@@ -327,9 +396,17 @@ fn protocol_rejects_injected_and_truncated_input() {
     ] {
         assert!(request(&s).is_err())
     }
-    assert!(line(io::Cursor::new(vec![b'a'; 193]), Instant::now() + SECOND).is_err());
+    assert!(line(io::Cursor::new(vec![b'a'; 257]), Instant::now() + SECOND).is_err());
     assert!(line(io::Cursor::new(b"go"), Instant::now() + SECOND).is_err());
     assert!(request(&format!("grid1 web {head}")).is_ok());
+    let sig = "f".repeat(64);
+    assert_eq!(
+        request(&format!("grid2 web {head} {sig}")).unwrap().2,
+        Some(sig.as_str())
+    );
+    assert!(request(&format!("grid2 web {head} {head}")).is_err());
+    assert!(request(&format!("grid1 web {head} {sig}")).is_err());
+    assert!(request(&format!("grid2 web {head} {sig} exec")).is_err());
 }
 
 pub fn ready(c: &Check) -> Result<()> {

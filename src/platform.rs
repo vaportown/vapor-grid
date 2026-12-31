@@ -48,6 +48,12 @@ pub struct Capacity {
     pub load: Option<f64>,
 }
 impl Capacity {
+    // A fresh reading can cover several admissions before the first process
+    // allocates its memory. Charge the whole reservation set against it.
+    pub fn admission_pool(&self) -> f64 {
+        self.free.map_or(self.pool, |gb| self.pool.min(gb))
+    }
+
     pub fn read(limit: f64) -> Self {
         let memory = os::memory();
         let pressure = env::var("VAPOR_GRID_SQUEEZE")

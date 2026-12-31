@@ -41,6 +41,32 @@ def versions(tool):
     ]
 
 
+def cargo_configured(start, home):
+    # A private HOME changes Cargo's global config, but Cargo also searches
+    # every physical parent of the working directory, including the login home.
+    if not home.is_absolute():
+        return True
+    try:
+        start = start.resolve(strict=True)
+        for parent in dict.fromkeys((start, *start.parents, home)):
+            folder = parent / ".cargo"
+            try:
+                mode = folder.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISDIR(mode):
+                return True
+            for name in ("config", "config.toml"):
+                try:
+                    (folder / name).lstat()
+                except FileNotFoundError:
+                    continue
+                return True
+    except (OSError, RuntimeError):
+        return True
+    return False
+
+
 def capacity(folder):
     """Each decision uses fresh CPU intervals, independent of the login shell."""
     cores, ram, used, pressure = map(
@@ -123,8 +149,15 @@ def interrupted(*_):
     raise KeyboardInterrupt
 
 
-def execute(plan, folder):
+def working_directory(plan, folder):
     work = folder / "src"
+    cwd = (work / plan["cwd"]).resolve()
+    if not cwd.is_relative_to(work.resolve()):
+        raise ValueError
+    return cwd
+
+
+def execute(plan, folder):
     home = folder / "home"
     temp = folder / "temp"
     home.mkdir()
@@ -138,12 +171,9 @@ def execute(plan, folder):
         CARGO_INCREMENTAL="0",
         CARGO_NET_RETRY="1",
     )
-    cwd = (work / plan["cwd"]).resolve()
-    if not cwd.is_relative_to(work.resolve()):
-        raise ValueError
     proc = subprocess.Popen(
         [TOOLS[plan["tool"]], *plan["args"]],
-        cwd=cwd,
+        cwd=working_directory(plan, folder),
         stdin=subprocess.DEVNULL,
         env=env,
         start_new_session=True,
@@ -204,7 +234,10 @@ def remote():
         if not 0 < size <= 32768:
             raise ValueError
         plan = json.loads(receive(size, 12))
-        if plan["versions"] != versions(plan["tool"]):
+        cargo = plan["tool"] == "cargo"
+        if plan["versions"] != versions(plan["tool"]) or (
+            cargo and cargo_configured(base, Path.home())
+        ):
             send("toolchain")
             return 0
         send("upload")
@@ -218,9 +251,16 @@ def remote():
             if not capacity(root):
                 send("busy")
                 return 0
+            if cargo and cargo_configured(working_directory(plan, root), root / "home"):
+                send("toolchain")
+                return 0
             send("prepared")
             if receive(3, 10) != b"go\n":
                 return 1
+            if cargo and cargo_configured(working_directory(plan, root), root / "home"):
+                # The sender committed the job. Report a failure without a retry.
+                print("vapor-grid: remote Cargo settings changed.", file=sys.stderr)
+                return 125
             return execute(plan, root)
     finally:
         os.close(slot)

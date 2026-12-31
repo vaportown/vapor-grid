@@ -5,6 +5,7 @@ test and a manifest, so this test runs before a public release exists.
 """
 import asyncio
 import hashlib
+import json
 import os
 from pathlib import Path
 import sys
@@ -68,7 +69,7 @@ esac
                 data = await process.stdin.read()
             else:
                 hello = await process.stdin.readline()
-                assert hello.startswith(b"grid1 suite ")
+                assert hello.startswith((b"grid1 suite ", b"grid2 "))
                 child.stdin.write(hello)
                 await child.stdin.drain()
                 reply = await child.stdout.readline()
@@ -76,7 +77,9 @@ esac
                 data = await process.stdin.readline() if reply == b"prepared\n" else b""
                 seen.append(data)
             out, err = await child.communicate(data)
-            if drop:
+            if drop == "silent":
+                process.exit(0)
+            elif drop:
                 process.exit(255)
             else:
                 process.stdout.write(out)
@@ -96,7 +99,7 @@ esac
         trust = folder / "trusted"
         trust.write_bytes(f"[127.0.0.1]:{port} ".encode() + server.export_public_key())
         cfg = folder / "ssh.conf"
-        cfg.write_text(f"""Host builder
+        cfg.write_text(f"""Host builder worker
     User grid
     HostName 127.0.0.1
     Port {port}
@@ -147,6 +150,94 @@ esac
         assert marker.read_text().splitlines() == ["ran"] * 3
         assert seen.count(b"go\n") == 3
         print("Verified checksum refusal, install, repeat, consent, probe, local, explicit and automatic SSH, and lost output")
+        drop = False
+        for name, other in [("first", "second"), ("second", "first")]:
+            script = f"""set -eu
+echo {name} >> "$HOME/distributed"
+touch "$HOME/{name}"
+i=0
+until test -f "$HOME/{other}"; do
+    i=$((i+1))
+    if test "$i" -ge 10; then exit 9; fi
+    sleep 1
+done
+echo grid-case ok {name}
+"""
+            args = [name, "--mem", "0.1", "--", "/bin/sh", "-c", script]
+            await cli("save", *args)
+            program = await asyncio.create_subprocess_exec(
+                installed, "allow", *args, env=remote_env, cwd=case.peer/"web",
+            )
+            assert await program.wait() == 0
+        batches = case.settings.with_name("batches.json")
+        a = dict(check="first", on={"builder":100}, cases=["first"])
+        b = dict(check="second", on={"worker":100}, cases=["second"])
+        batches.write_text(json.dumps({"group":{"jobs":[a, b]}}))
+        aa = ("batch", "group")
+        await cli(*aa, VAPOR_GRID_MAX_WAIT="15")
+        remote_hits = case.peer / "distributed"
+        assert sorted(remote_hits.read_text().splitlines()) == ["first", "second"]
+        assert seen.count(b"go\n") == 5
+        batches.write_text(json.dumps({"group":{"jobs":[a]}}))
+        # A receiver can approve a different command under the same name for
+        # a legacy check. It must never substitute it for a batch command.
+        approved = case.remote.read_bytes()
+        bad = json.loads(approved)
+        bad["first"]["command"] = ["/bin/sh", "-c", 'touch "$HOME/wrong"']
+        case.remote.write_text(json.dumps(bad))
+        _, err = await cli(*aa, code=75, VAPOR_GRID_MAX_WAIT="3")
+        assert b"declined" in err and not (case.peer/"wrong").exists()
+        case.remote.write_bytes(approved)
+        # A busy first choice must let another candidate start. No remote go.
+        fallback = dict(a, on={"builder":100, "local":500})
+        next_job = dict(b, needs=["first"], on=fallback["on"])
+        batches.write_text(json.dumps({"group":{"jobs":[fallback, next_job]}}))
+        (folder/"second").touch()
+        remote_env["VAPOR_GRID_LOAD"] = "3"
+        before = len(seen)
+        _, err = await cli(*aa, VAPOR_GRID_MAX_WAIT="15")
+        assert b"declined" in err and b"on local passed" in err
+        assert seen.count(b"go\n") == 5
+        # Pressure applies to the computer. Do not contact it again for
+        # every ready check while other destinations have spare capacity.
+        assert len(seen) == before + 1
+        local_runs = ["first", "second"]
+        assert (folder/"distributed").read_text().splitlines() == local_runs
+        batches.write_text(json.dumps({"group":{"jobs":[fallback]}}))
+        remote_env["VAPOR_GRID_LOAD"] = "0"
+        drop = True
+        _, err = await cli(*aa, code=255, VAPOR_GRID_MAX_WAIT="15")
+        assert b"unknown" in err
+        assert seen.count(b"go\n") == 6
+        assert len(remote_hits.read_text().splitlines()) == 3
+        assert (folder/"distributed").read_text().splitlines() == local_runs
+        # A success exit from a wrapper that swallowed the response is not evidence.
+        drop = "silent"
+        fallback["cases"] = []
+        batches.write_text(json.dumps({"group":{"jobs":[fallback]}}))
+        await cli(*aa, code=255, VAPOR_GRID_MAX_WAIT="15")
+        assert seen.count(b"go\n") == 7
+        assert len(remote_hits.read_text().splitlines()) == 4
+        assert (folder/"distributed").read_text().splitlines() == local_runs
+        drop = False
+        # A passing command that dirties only the remote checkout cannot
+        # release a local dependent, even with complete case output.
+        mutate = ["mutate", "--mem", "0.1", "--", "/bin/sh", "-c",
+                  'echo changed > example.txt; echo grid-case ok mut']
+        await cli("save", *mutate)
+        program = await asyncio.create_subprocess_exec(installed, "allow", *mutate,
+                    env=remote_env, cwd=case.peer/"web")
+        assert await program.wait() == 0
+        batches.write_text(json.dumps({"group":{"jobs":[
+            dict(check="mutate",on={"builder":1},cases=["mut"]),
+            dict(check="first",needs=["mutate"])
+        ]}}))
+        out, err = await cli(*aa, code=1, VAPOR_GRID_MAX_WAIT="15")
+        assert b"grid-case ok mut" in out and b"commit or remove local changes" in err, (out, err)
+        assert (case.peer / "web/example.txt").read_text() == "changed\n"
+        assert (folder/"distributed").read_text().splitlines() == local_runs
+        assert seen.count(b"go\n") == 8
+        print("Verified simultaneous SSH aliases, mismatched commands, refusal, and no replay after go")
 
 
 case = test_portable.Handoff()

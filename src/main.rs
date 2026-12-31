@@ -1,5 +1,10 @@
+mod actions;
+mod batch;
 mod config;
+mod history;
+mod matrix;
 mod peer;
+mod plan;
 mod platform;
 mod queue;
 mod tools;
@@ -21,6 +26,14 @@ vapor-grid check [NAME]                 List saved checks or run one
 vapor-grid hosts                        List hosts without connecting
 vapor-grid status                       Show capacity, hosts, and jobs
 vapor-grid jobs                         List running and waiting jobs
+vapor-grid plan [NAME]                  List batches or preview one offline
+vapor-grid batch NAME                   Run approved checks in dependency order
+vapor-grid history NAME                 Print recent batch results as JSON
+vapor-grid matrix N                     Split a JSON case list into up to N jobs
+vapor-grid shard N K -- COMMAND         Run shard K and write its JSON receipt
+vapor-grid verify N                     Verify the inventory and shard receipts
+vapor-grid actions OWNER/REPO WORKFLOW.yml RUN ATTEMPT [JOB ...]
+                                        Wait for an exact GitHub push run
 
 Use a trusted server with an SSH alias and a dedicated account
 vapor-grid setup HOST                   Install Grid over SSH on Linux or macOS
@@ -54,17 +67,30 @@ fn hosts() -> Result<()> {
             peers.insert(host);
         }
     }
-    if peers.is_empty() && !incoming {
+    let mut observers = std::collections::BTreeSet::new();
+    for (_, batch) in batch::policies()? {
+        batch.validate()?;
+        for job in batch.jobs {
+            peers.extend(job.on.into_keys().filter(|h| h != plan::LOCAL));
+        }
+        if let Some(a) = batch.actions {
+            observers.insert((a.repo, a.workflow));
+        }
+    }
+    if peers.is_empty() && !incoming && observers.is_empty() {
         println!("Remote checks are off.")
     }
     for host in peers {
         println!("remote  {host} (named checks)");
     }
+    for (repo, workflow) in observers {
+        println!("observe {repo} {workflow} (GitHub Actions)");
+    }
     Ok(())
 }
 
 #[cfg(windows)]
-fn executable(tool: &str) -> Option<std::path::PathBuf> {
+fn executable_at(tool: &str, root: &Path) -> Option<std::path::PathBuf> {
     let path = Path::new(tool);
     let dirs = if path.components().count() > 1 {
         vec![std::path::PathBuf::new()]
@@ -72,7 +98,7 @@ fn executable(tool: &str) -> Option<std::path::PathBuf> {
         env::split_paths(&env::var_os("PATH")?).collect()
     };
     for d in dirs {
-        let candidate = d.join(path);
+        let candidate = root.join(d).join(path);
         if path.extension().is_some() && candidate.is_file() {
             return Some(candidate);
         }
@@ -88,30 +114,32 @@ fn executable(tool: &str) -> Option<std::path::PathBuf> {
     None
 }
 
-#[cfg(windows)]
 fn available(tool: &str) -> bool {
-    executable(tool).is_some()
+    executable_at(tool, Path::new(".")).is_some()
 }
 
 #[cfg(unix)]
-fn available(tool: &str) -> bool {
+fn executable_at(tool: &str, root: &Path) -> Option<std::path::PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let ok = |p: &Path| {
         p.metadata()
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     };
     if tool.contains('/') {
-        return ok(Path::new(tool));
+        let path = root.join(tool);
+        return ok(&path).then_some(path);
     }
-    env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| ok(&p.join(tool)))
+    env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .map(|p| root.join(p).join(tool))
+        .find(|p| ok(p))
 }
 
-fn launch(cmd: &[String], reserved: bool, incoming: bool) -> Result<i32> {
+fn program(cmd: &[String], reserved: bool, incoming: bool) -> Result<Option<Command>> {
     #[cfg(windows)]
     let mut child = {
-        let Some(path) = executable(&cmd[0]) else {
+        let Some(path) = executable_at(&cmd[0], Path::new(".")) else {
             eprintln!("vapor-grid: cannot find {} on PATH", cmd[0]);
-            return Ok(127);
+            return Ok(None);
         };
         if path
             .extension()
@@ -135,6 +163,13 @@ fn launch(cmd: &[String], reserved: bool, incoming: bool) -> Result<i32> {
     if incoming {
         child.stdin(Stdio::null());
     }
+    Ok(Some(child))
+}
+
+fn launch(cmd: &[String], reserved: bool, incoming: bool) -> Result<i32> {
+    let Some(mut child) = program(cmd, reserved, incoming)? else {
+        return Ok(127);
+    };
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -273,6 +308,28 @@ fn run() -> Result<i32> {
         "status" | "jobs" if args.len() == 1 => queue::status(action == "jobs")?,
         "setup" if args.len() == 2 => return peer::setup(&args[1]),
         "check" => return check(&args[1..]),
+        "actions" => return actions::run(&args[1..]),
+        "shard" => return matrix::shard(&args[1..]),
+        "matrix" | "verify" if args.len() == 2 => return matrix::run(&args[1], action == "verify"),
+        "plan" if args.len() == 1 => {
+            let policies = batch::policies()?;
+            if policies.is_empty() {
+                println!("No batches. See ~/.config/vapor-grid/batches.json.");
+            }
+            for (name, batch) in policies {
+                ensure!(config::name(&name, 80), "invalid batch name");
+                batch.validate()?;
+                let noun = if batch.jobs.len() == 1 {
+                    "check"
+                } else {
+                    "checks"
+                };
+                println!("{name} ({} {noun})", batch.jobs.len());
+            }
+        }
+        "plan" | "batch" if args.len() == 2 => return batch::run(&args[1], action == "plan"),
+        "history" if args.len() == 2 => history::show(&args[1])?,
+        "_unit" => return batch::unit(&args[1..]),
         "_peer" if args.len() == 1 => return peer::accept(),
         "files" => bail!(
             "Mac source copies use the optional Python wrappers. See https://vapor.town/docs/grid#remote"
