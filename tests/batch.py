@@ -515,6 +515,34 @@ class Batch(unittest.TestCase):
         self.assertEqual([(r["check"], r["target"]) for r in events if r["check"] == "flex"],
                          [("flex", "local")])
 
+    def test_a_result_can_release_siblings_waiting_for_its_dependent(self):
+        # A sibling that inherits the reporter's pipe can keep it open until
+        # the deadline. The coordinator needs EOF to start the dependent.
+        def wait_for(names):
+            return f"""
+end = time.monotonic() + 10
+while not all((root/name).exists() for name in {names!r}):
+    if time.monotonic() >= end:
+        raise SystemExit("waiting for {', '.join(names)}")
+    time.sleep(.01)
+"""
+
+        siblings = ["one", "two", "three"]
+        for name in siblings:
+            self.check(name, f"(root/'{name}').touch();" + wait_for(["go"]))
+        self.check("report", wait_for(siblings) + "print('grid-case ok ready')")
+        self.check("release", "(root/'go').touch()")
+        self.batch(
+            [dict(check=name) for name in siblings]
+            + [dict(check="report", cases=["ready"]), dict(check="release", needs=["report"])],
+            slots={"local": len(siblings) + 1},
+        )
+        try:
+            self.cli("batch", "sample", VAPOR_GRID_MAX_WAIT="15")
+        finally:
+            (self.home / "go").touch()
+        self.assertCountEqual(self.marker.read_text().splitlines(), siblings + ["report", "release"])
+
     def test_one_available_reservation_and_another_destination(self):
         self.check("one", mem=0.6)
         self.check("two", mem=0.6)

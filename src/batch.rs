@@ -14,7 +14,7 @@ use std::{
     collections::{BTreeMap as Map, BTreeSet as Set},
     env,
     io::{self, BufRead, BufReader, Read, Write},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -454,8 +454,7 @@ pub(crate) fn stream(source: impl Read, output: &mut impl Write, cases: &[String
     Ok(ok && expected.is_empty())
 }
 
-fn execute(mut cmd: Command, cases: &[String]) -> Result<Outcome> {
-    let mut child = cmd.spawn().context("cannot start Grid worker")?;
+fn observe(mut child: Child, cases: &[String]) -> Result<Outcome> {
     let output = child.stdout.take().unwrap();
     let mut reader = BufReader::new(output);
     let mut first = String::new();
@@ -764,19 +763,26 @@ fn coordinate(
                 let check = step.check.clone();
                 let duration = step.duration();
                 let budget = wait.saturating_sub(ready[&check].elapsed());
-                let cmd = set.process(&step, attempt, budget, wait.is_zero())?;
+                let mut cmd = set.process(&step, attempt, budget, wait.is_zero())?;
                 let cases = jobs[&check].cases.clone();
                 let started = Instant::now();
                 state
                     .running
                     .insert(check.clone(), (step.target.clone(), duration));
                 in_flight.insert(check.clone(), (started, duration));
+                // On systems without pipe2, a concurrent spawn can inherit
+                // another worker's pipe before close-on-exec is set. Create
+                // each child here so siblings cannot delay its EOF. Drain
+                // and wait in parallel while the coordinator keeps placing.
+                let child = cmd.spawn().context("cannot start Grid worker");
                 let sender = tx.clone();
                 thread::spawn(move || {
-                    let outcome = execute(cmd, &cases).unwrap_or_else(|err| {
-                        eprintln!("vapor-grid: {} failed ({err:#})", step.check);
-                        Outcome::Unknown
-                    });
+                    let outcome = child
+                        .and_then(|child| observe(child, &cases))
+                        .unwrap_or_else(|err| {
+                            eprintln!("vapor-grid: {} failed ({err:#})", step.check);
+                            Outcome::Unknown
+                        });
                     let _ = sender.send(Finished {
                         step,
                         started,
