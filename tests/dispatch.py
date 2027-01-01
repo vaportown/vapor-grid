@@ -301,6 +301,31 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(declined, [True])
         self.assertEqual(result["receipts"], [self.report(i) for i in sorted(self.parts)])
 
+    def test_optional_worker_matrix_leaves_room_for_longer_elapsed_times(self):
+        # The original matrix fits exactly. A worker-specific matrix with
+        # the same names needs more digits for each estimated duration.
+        names = [f"t{i:04d}" + "x" * 111 for i in range(4096)]
+        work = dict(self.work, cases=[{"id": k, "ms": 1} for k in names])
+
+        def output_size():
+            raw = subprocess.check_output([GRID, "matrix", "8"], input=json.dumps(work).encode())
+            return len(raw.strip())
+
+        limit = 480 * 1024
+        padding = limit - output_size()
+        self.assertIn(padding, range(len(names) + 1))
+        for case in work["cases"][:padding]:
+            case["id"] += "z"
+        self.assertEqual(output_size(), limit)
+        workers = [
+            Worker(None, case_ms={
+                c["id"]: 1000 if i % 8 == j else 5000 for i, c in enumerate(work["cases"])
+            }) for j in range(8)
+        ]
+        plan = Schedule(GRID, work, 8, workers, group_by_support=True)
+        self.assertEqual(plan.work, work)
+        self.assertEqual(len(plan.pending), 8)
+
     def test_fewer_positions_than_support_sets(self):
         work = dict(self.work, cases=[
             {"id": "left", "ms": 1}, {"id": "right", "ms": 1}, {"id": "both", "ms": 10},

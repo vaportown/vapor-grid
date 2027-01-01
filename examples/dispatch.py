@@ -19,6 +19,7 @@ from types import MappingProxyType
 
 DAY_MS = 86_400_000
 INVENTORY_LIMIT = 2 * 1024**2
+MATRIX_LIMIT = 480 * 1024
 Execute = Callable[[int], dict]
 Serve = Callable[[Execute], None]
 
@@ -170,6 +171,12 @@ def grouped_inventory(grid, work, count, workers, base, costs, parts):
     if not any(len(slots) > 1 and len(names) > 1 for slots, names in by_support.items()):
         return fallback
     if all(row == costs[0] for row in costs) and len({(w.ready_ms, w.overhead_ms) for w in workers}) == 1:
+        return fallback
+
+    # Both optional matrices list every name once and at most count parts.
+    # Bound the output with a full-width time and shard number in every part.
+    empty = dict(parts[0], cases=[], estimated_ms=2**64 - 1, shard=count)
+    if len(encode({"include": [empty] * count})) + len(encode(list(base))) > MATRIX_LIMIT:
         return fallback
 
     # Split each support set by the worker the case matrix prefers. Never
