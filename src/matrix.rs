@@ -14,7 +14,28 @@ use std::{
 #[serde(deny_unknown_fields)]
 struct Case {
     id: String,
-    ms: u64,
+    ms: Estimate,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Estimate {
+    Base(u64),
+    // Absolute durations by worker position. A missing duration rules out that slot.
+    ByWorker(Vec<Option<u64>>),
+}
+
+impl Estimate {
+    fn order(&self, count: usize) -> (usize, std::cmp::Reverse<u64>) {
+        let (eligible, fastest) = match self {
+            Self::Base(ms) => (count, *ms),
+            Self::ByWorker(row) => (
+                row.iter().flatten().count(),
+                row.iter().flatten().copied().min().unwrap_or_default(),
+            ),
+        };
+        (eligible, std::cmp::Reverse(fastest))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -48,14 +69,17 @@ struct Part {
 }
 
 impl Part {
-    fn finish(&self, job: &Case) -> u64 {
-        self.estimated_ms + self.cost(job)
+    fn finish(&self, job: &Case) -> Option<u64> {
+        Some(self.estimated_ms + self.cost(job)?)
     }
 
-    fn cost(&self, job: &Case) -> u64 {
+    fn cost(&self, job: &Case) -> Option<u64> {
         // With the bounds below, even a whole inventory on the slowest
-        // worker fits in u64. Every case consumes at least one millisecond.
-        (job.ms * self.time_percent).div_ceil(100)
+        // worker fits in u64. Every eligible case costs at least one millisecond.
+        match &job.ms {
+            Estimate::Base(ms) => Some((ms * self.time_percent).div_ceil(100)),
+            Estimate::ByWorker(row) => row[self.shard - 1],
+        }
     }
 }
 
@@ -111,14 +135,18 @@ fn improve(
         }
         return;
     };
+    // Even equal rates and release times can have different eligible cases.
+    let interchangeable = remaining.iter().all(|c| matches!(c.ms, Estimate::Base(_)));
     let mut seen = BTreeSet::new();
     for i in 0..parts.len() {
         if *budget == 0 {
             break;
         }
         let cost = parts[i].estimated_ms;
-        let end = parts[i].finish(job);
-        if end >= bound || !seen.insert((cost, parts[i].time_percent)) {
+        let Some(end) = parts[i].finish(job) else {
+            continue;
+        };
+        if end >= bound || (interchangeable && !seen.insert((cost, parts[i].time_percent))) {
             continue;
         }
         parts[i].estimated_ms = end;
@@ -129,19 +157,18 @@ fn improve(
     }
 }
 
-fn improve_pair(cases: &[Case], mut parts: Vec<Part>, best: &mut Vec<Part>) {
+fn improve_pair(cases: &[Case], mut parts: Vec<Part>, best: &mut Vec<Part>) -> Result<()> {
     let ready = [parts[0].estimated_ms, parts[1].estimated_ms];
-    let costs = cases
-        .iter()
-        .map(|c| [Some(parts[0].cost(c)), Some(parts[1].cost(c))]);
+    let costs = cases.iter().map(|c| [parts[0].cost(c), parts[1].cost(c)]);
     if let Some(mask) = crate::plan::split_pair(ready, costs, longest(best)) {
         for (i, job) in cases.iter().enumerate() {
             let part = &mut parts[((mask >> i) & 1) as usize];
-            part.estimated_ms = part.finish(job);
+            part.estimated_ms = part.finish(job).context("ineligible worker in split")?;
             part.cases.push(job.id.clone());
         }
         *best = parts;
     }
+    Ok(())
 }
 
 fn partition(mut work: Work, count: usize) -> Result<Vec<Part>> {
@@ -158,18 +185,34 @@ fn partition(mut work: Work, count: usize) -> Result<Vec<Part>> {
         (1..=4096).contains(&work.cases.len()),
         "list 1 to 4096 cases"
     );
+    let weighted = work.workers.is_some();
     let mut seen = BTreeSet::new();
+    let range = 1..=crate::plan::DAY_MS;
     for case in &work.cases {
         ensure!(
-            config::name(&case.id, 160)
-                && seen.insert(&case.id)
-                && (1..=crate::plan::DAY_MS).contains(&case.ms),
-            "use distinct case names and durations from 1 to 86400000 ms"
+            config::name(&case.id, 160) && seen.insert(&case.id),
+            "use distinct case names"
         );
+        match &case.ms {
+            Estimate::Base(ms) => {
+                ensure!(range.contains(ms), "use durations from 1 to 86400000 ms")
+            }
+            Estimate::ByWorker(row) => ensure!(
+                weighted
+                    && row.len() == count
+                    && row.iter().any(Option::is_some)
+                    && row.iter().flatten().all(|ms| range.contains(ms)),
+                "provide workers and one duration or null per slot for {}. At least one slot must take the case. Use 1 to 86400000 ms",
+                case.id
+            ),
+        }
     }
-    work.cases
-        .sort_by(|a, b| b.ms.cmp(&a.ms).then(a.id.cmp(&b.id)));
-    let weighted = work.workers.is_some();
+    // Schedule scarce cases first. Scalar inventories retain their original order.
+    work.cases.sort_by(|a, b| {
+        a.ms.order(count)
+            .cmp(&b.ms.order(count))
+            .then(a.id.cmp(&b.id))
+    });
     if let Some(workers) = &work.workers {
         ensure!(
             workers.len() == count,
@@ -206,15 +249,16 @@ fn partition(mut work: Work, count: usize) -> Result<Vec<Part>> {
         .collect();
     let mut best = parts.clone();
     for case in &work.cases {
-        let bucket = best
+        let (end, bucket) = best
             .iter_mut()
-            .min_by_key(|p| (p.finish(case), p.cases.is_empty()))
-            .unwrap();
-        bucket.estimated_ms = bucket.finish(case);
+            .filter_map(|p| Some((p.finish(case)?, p)))
+            .min_by_key(|(end, p)| (*end, p.cases.is_empty()))
+            .context("no eligible worker")?;
+        bucket.estimated_ms = end;
         bucket.cases.push(case.id.clone());
     }
     if weighted && parts.len() == 2 && work.cases.len() <= u64::BITS as usize {
-        improve_pair(&work.cases, parts, &mut best);
+        improve_pair(&work.cases, parts, &mut best)?;
     } else if work.cases.len() <= 10 {
         // Different rates remove the symmetry that bounds the original
         // search. Limit exploration deterministically on both producer and verifier.
@@ -255,11 +299,20 @@ fn verify(reports: Reports, count: usize) -> Result<usize> {
     Ok(total)
 }
 
-fn read() -> Result<Vec<u8>> {
+const MIB: usize = 1024 * 1024;
+const INVENTORY_LIMIT: usize = 2 * MIB;
+// A report includes the inventory, up to 4,096 test IDs and statuses,
+// and up to 256 copies of the revision and plan digest.
+const REPORT_LIMIT: usize = 4 * MIB;
+
+fn read(limit: usize) -> Result<Vec<u8>> {
     let mut input = Vec::new();
-    const MAX: u64 = 2 * 1024 * 1024;
-    io::stdin().take(MAX + 1).read_to_end(&mut input)?;
-    ensure!(input.len() as u64 <= MAX, "matrix input exceeds 2 MiB");
+    io::stdin().take(limit as u64 + 1).read_to_end(&mut input)?;
+    ensure!(
+        input.len() <= limit,
+        "matrix input exceeds {} MiB",
+        limit / MIB
+    );
     Ok(input)
 }
 
@@ -273,7 +326,10 @@ pub fn shard(args: &[String]) -> Result<i32> {
         sep == "--" && !command.is_empty(),
         "use -- COMMAND [ARG...]"
     );
-    let parts = partition(serde_json::from_slice(&read()?)?, count.parse()?)?;
+    let parts = partition(
+        serde_json::from_slice(&read(INVENTORY_LIMIT)?)?,
+        count.parse()?,
+    )?;
     let number: usize = index.parse()?;
     let part = parts
         .into_iter()
@@ -322,12 +378,19 @@ pub fn shard(args: &[String]) -> Result<i32> {
 
 pub fn run(count: &str, check: bool) -> Result<i32> {
     let n = count.parse::<usize>()?;
-    let input = read()?;
     if check {
-        let total = verify(serde_json::from_slice(&input)?, n)?;
+        let input = read(REPORT_LIMIT)?;
+        let reports: Reports = serde_json::from_slice(&input)?;
+        if input.len() > INVENTORY_LIMIT {
+            ensure!(
+                serde_json::to_vec(&reports.work)?.len() <= INVENTORY_LIMIT,
+                "inventory exceeds 2 MiB"
+            );
+        }
+        let total = verify(reports, n)?;
         println!("All {total} cases passed once.");
     } else {
-        let parts = partition(serde_json::from_slice(&input)?, n)?;
+        let parts = partition(serde_json::from_slice(&read(INVENTORY_LIMIT)?)?, n)?;
         let matrix = serde_json::to_string(&serde_json::json!({"include":parts}))?;
         ensure!(
             matrix.len() <= 480 * 1024,
@@ -380,8 +443,24 @@ mod tests {
     }
 
     #[test]
-    fn different_release_times_and_rates_match_enumeration() {
-        for seed in 0..100_usize {
+    fn equal_speeds_do_not_make_workers_interchangeable() {
+        let inventory = serde_json::json!({
+            "revision":"1".repeat(40),
+            "workers":vec![serde_json::json!({"ready_ms":0,"time_percent":100});3],
+            "cases":[{"id":"a","ms":[3,3,null]},
+                     {"id":"b","ms":[2,null,2]},
+                     {"id":"c","ms":[2,null,2]}]
+        });
+        let parts = partition(serde_json::from_value(inventory).unwrap(), 3).unwrap();
+        // Putting a on slot 1 leaves both other cases on slot 3 for a total of 4 ms.
+        assert_eq!(longest(&parts), 3);
+        assert_eq!(parts[1].shard, 2);
+        assert_eq!(parts[1].cases, ["a"]);
+    }
+
+    #[test]
+    fn different_release_times_rates_and_eligibility_match_enumeration() {
+        for seed in 0..220_usize {
             let count = 1 + seed % 3;
             let n = 1 + (seed * 17 % 7);
             let workers: Vec<_> = (0..count)
@@ -393,22 +472,37 @@ mod tests {
             let cases: Vec<_> = (0..n)
                 .map(|i| Case {
                     id: i.to_string(),
-                    ms: (1 + (seed * 3 + i * 17) % 37) as u64,
+                    ms: if seed < 100 || i % 3 == 1 {
+                        Estimate::Base((1 + (seed * 3 + i * 17) % 37) as u64)
+                    } else {
+                        Estimate::ByWorker(
+                            (0..count)
+                                .map(|slot| {
+                                    let draw = 31 * seed + 7 * i + 13 * slot;
+                                    (slot == (seed + i) % count || draw % 5 < 3)
+                                        .then_some((1 + draw % 47) as u64)
+                                })
+                                .collect(),
+                        )
+                    },
                 })
                 .collect();
             // Encode every assignment as n base-count digits. An idle worker
             // has no effect, even when it would join the run much later.
             let expected = (0..count.pow(n as u32))
-                .map(|mut index| {
+                .filter_map(|mut index| {
                     let mut ends = [0_u64; 3];
                     for case in &cases {
                         let i = index % count;
                         index /= count;
                         let w = workers[i];
-                        ends[i] =
-                            ends[i].max(w.ready_ms) + (case.ms * w.time_percent).div_ceil(100);
+                        let cost = match &case.ms {
+                            Estimate::Base(ms) => (ms * w.time_percent).div_ceil(100),
+                            Estimate::ByWorker(row) => row[i]?,
+                        };
+                        ends[i] = ends[i].max(w.ready_ms) + cost;
                     }
-                    ends.into_iter().max().unwrap()
+                    ends.into_iter().max()
                 })
                 .min()
                 .unwrap();
@@ -464,7 +558,7 @@ mod tests {
                     .enumerate()
                     .map(|(i, &ms)| Case {
                         id: i.to_string(),
-                        ms,
+                        ms: Estimate::Base(ms),
                     })
                     .collect(),
             };

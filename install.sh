@@ -2,7 +2,7 @@
 # The same installer runs over SSH with vapor-grid setup HOST.
 set -eu
 install_grid() {
-    version=2027.1.1+1
+    version=2027.1.1+2
     base=https://github.com/vaportown/vapor-grid/releases/download/v$version
     if [ "$(id -u)" -eq 0 ]; then
         echo "Sign in as a dedicated user without root access." >&2
