@@ -210,6 +210,44 @@ class Dispatch(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "fixed worker"):
                 Schedule(GRID, original, 2, workers, group_by_support=True)
 
+    def test_free_position_keeps_a_second_destination_after_a_decline(self):
+        # The first split gives the three shared tests to the fastest worker.
+        # Splitting the two long left-only tests would leave all three shared
+        # tests in one shard that neither remaining worker can take.
+        work = dict(self.work, cases=[
+            {"id": "left-1", "ms": 100}, {"id": "left-2", "ms": 100},
+            {"id": "right", "ms": 200}, {"id": "left-fast", "ms": 10},
+            {"id": "right-fast", "ms": 10}, {"id": "common", "ms": 1},
+        ])
+        assigned = []
+        declined = threading.Event()
+
+        def fast(serve):
+            declined.set()
+            raise Unavailable()
+
+        def worker(side):
+            times = {c["id"]: c["ms"] if c["id"].startswith(side) or c["id"] == "common"
+                     else None for c in work["cases"]}
+
+            def execute(k):
+                for name in self.parts[k]["cases"]:
+                    self.assertIsNotNone(times[name])
+                    assigned.append(name)
+                return self.report(k)
+
+            return Worker(lambda serve: serve(execute), case_ms=times)
+
+        fastest = {c["id"]: 1 if c["ms"] <= 10 else None for c in work["cases"]}
+        workers = [Worker(fast, case_ms=fastest), worker("left"), worker("right")]
+        plan = Schedule(GRID, work, 4, workers, group_by_support=True)
+        self.parts = dict(plan.pending)
+        self.assertEqual(len(self.parts), 4)
+        report = plan.run()
+        self.assertTrue(declined.is_set())
+        self.assertCountEqual(assigned, [c["id"] for c in work["cases"]])
+        self.assertEqual(len(report["receipts"]), 4)
+
     def test_more_support_sets_than_live_shards(self):
         work = dict(self.work, cases=[
             {"id": f"item-{mask}", "ms": 100} for mask in range(1, 128)

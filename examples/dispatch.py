@@ -71,6 +71,34 @@ def require(ok, message):
         raise ValueError(message)
 
 
+def separate_shared(groups, count, base, costs):
+    """Split off cases another worker can take. The original worker can take either part."""
+
+    def split(names):
+        total = sum(base[k] for k in names)
+        best = (0, None)
+        for row in costs:
+            shared = sum(base[k] for k in names if row[k] is not None)
+            # Maximize the duration of the smaller side. A worker that
+            # can take everything or nothing scores zero.
+            score = min(shared, total - shared)
+            if score > best[0]:
+                best = score, row
+        return best
+
+    options = [split(names) for names in groups]
+    while len(groups) < count:
+        i = max(range(len(groups)), key=lambda j: options[j][0])
+        _, row = options[i]
+        if row is None:
+            break
+        names = groups[i]
+        groups[i] = [k for k in names if row[k] is not None]
+        groups.append([k for k in names if row[k] is None])
+        options[i] = split(groups[i])
+        options.append(split(groups[-1]))
+
+
 def grouped_inventory(grid, work, count, workers, base, costs):
     """Keep cases with the same eligible workers together when positions permit."""
     by_support = {}
@@ -91,6 +119,8 @@ def grouped_inventory(grid, work, count, workers, base, costs):
         )
         parts = grid_json(grid, ["matrix", str(len(workers))], provisional)["include"]
         groups = [part["cases"] for part in parts]
+        if len(groups) < count:
+            separate_shared(groups, count, base, costs)
 
     # Give each group a position, then divide the heaviest remaining loads.
     # Positions here are shard numbers. No connection has been opened.
