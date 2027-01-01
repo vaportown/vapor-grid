@@ -189,6 +189,118 @@ class Dispatch(unittest.TestCase):
             plan.run()
         self.assertEqual(sum(map(len, assigned)), 96)
 
+    def test_group_portable_cases_by_their_worker_times(self):
+        work = dict(self.work, cases=[{"id": k, "ms": 100} for k in "abcd"])
+        workers = [
+            Worker(None, case_ms={"a": 5, "b": 5, "c": 500, "d": 500}),
+            Worker(None, case_ms={"a": 500, "b": 500, "c": 5, "d": 5}),
+        ]
+
+        def first_wave(group):
+            plan = Schedule(GRID, work, 2, workers, group_by_support=group)
+            plan.idle, plan.arriving = plan.arriving, set()
+            proposed = plan.propose(0)
+            self.assertEqual(len(proposed), 2)
+            return {slot: plan.costs[slot][k] for slot, k in proposed}
+
+        self.assertEqual(first_wave(False), {0: 505, 1: 505})
+        self.assertEqual(first_wave(True), {0: 10, 1: 10})
+        self.assertNotIn("workers", work)
+
+        # An optional timing comparison must not invalidate an inventory
+        # that fits. Interruption must stop before any worker can connect.
+        with patch("dispatch.INVENTORY_LIMIT", 1):
+            plan = Schedule(GRID, work, 2, workers, group_by_support=True)
+            self.assertEqual(plan.work, work)
+        with patch("dispatch.forecast", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                Schedule(GRID, work, 2, workers, group_by_support=True)
+        self.assertEqual(first_wave(True), {0: 10, 1: 10})
+
+        # With enough startup or dispatch cost, one slot can take everything.
+        # On a tie keep the input and its original receipt plan.
+        for delay in (dict(ready_ms=2000), dict(overhead_ms=2000)):
+            other = Worker(None, case_ms=workers[1].case_ms, **delay)
+            plan = Schedule(GRID, work, 2, [workers[0], other], group_by_support=True)
+            self.assertEqual(plan.work, work)
+
+    def test_keep_the_original_if_the_gain_cannot_cover_an_extra_start(self):
+        work = dict(self.work, cases=[{"id": k, "ms": 100} for k in "abcd"])
+        for delay in (dict(ready_ms=200), dict(overhead_ms=200)):
+            workers = [Worker(None), Worker(None, **delay)]
+            plan = Schedule(GRID, work, 2, workers, group_by_support=True)
+            # A three-to-one split saves 100 ms if each estimate holds.
+            self.assertEqual(plan.work, work)
+
+    def test_a_late_worker_can_take_the_shard_it_runs_faster(self):
+        work = dict(self.work, cases=[{"id": k, "ms": 100} for k in "abcd"])
+        workers = [
+            Worker(None, ready_ms=20, case_ms={"a": 5, "b": 5, "c": 500, "d": 500}),
+            Worker(None, ready_ms=20, case_ms={"a": 500, "b": 500, "c": 5, "d": 5}),
+        ]
+        plan = Schedule(GRID, work, 2, workers, group_by_support=True)
+        plan.arriving.remove(0)
+        plan.idle.add(0)
+        first, = assign(plan, 20)
+        self.assertEqual(plan.costs[0][first[1]], 10)
+        plan.arriving.remove(1)
+        plan.idle.add(1)
+        second, = assign(plan, 23)
+        self.assertEqual(plan.costs[1][second[1]], 10)
+        self.assertFalse(plan.pending)
+
+    def test_an_overdue_slot_can_change_the_match_for_a_ready_worker(self):
+        work = dict(self.work, cases=[{"id": k, "ms": 100} for k in "abcdef"])
+
+        def worker(ready, left, middle, right):
+            row = dict(zip("abcdef", [left, left, middle, middle, right, right]))
+            return Worker(None, ready_ms=ready, case_ms=row)
+
+        plan = Schedule(GRID, work, 3, [
+            worker(0, 5, 60, 16), worker(3, 60, 5, 60), worker(5, 60, 15, 5),
+        ], group_by_support=True)
+        for now, slot in ((0, 0), (5, 2), (7, 1)):
+            plan.arriving.remove(slot)
+            plan.idle.add(slot)
+            (chosen, k), = assign(plan, now)
+            self.assertEqual(chosen, slot)
+            self.assertEqual(plan.costs[slot][k], 10)
+
+    def test_a_standby_that_stays_closed_does_not_price_the_split(self):
+        work = dict(self.work, cases=[{"id": k, "ms": 100} for k in "abcdef"])
+        workers = [
+            Worker(None, case_ms={k: 10 if k in fast else 500 for k in "abcdef"})
+            for fast in ("abc", "def")
+        ]
+        workers.append(Worker(None, ready_ms=60_000))
+        plan = Schedule(GRID, work, 3, workers, group_by_support=True)
+        self.assertNotEqual(plan.work, work)
+        plan.unopened, plan.arriving = plan.arriving, set()
+        self.assertEqual({slot for slot, _ in plan.propose(0)}, {0, 1})
+
+    def test_a_faster_grouping_keeps_every_backup_for_each_shard(self):
+        work = dict(self.work, cases=[{"id": k, "ms": 100} for k in "abcdx"])
+        declined = []
+
+        def decline(serve):
+            declined.append(True)
+            raise Unavailable()
+
+        workers = [
+            Worker(lambda serve: serve(self.report),
+                   case_ms={"a": 5, "b": 5, "c": 500, "d": 500, "x": 10}),
+            Worker(decline, case_ms={"a": 500, "b": 500, "c": 5, "d": 5, "x": None}),
+        ]
+        plan = Schedule(GRID, work, 3, workers, group_by_support=True)
+        self.parts = plan.pending.copy()
+        expected = {("a", "b"): {0, 1}, ("c", "d"): {0, 1}, ("x",): {0}}
+        self.assertEqual({
+            tuple(sorted(part["cases"])): plan.eligible[k] for k, part in self.parts.items()
+        }, expected)
+        result = plan.run()
+        self.assertEqual(declined, [True])
+        self.assertEqual(result["receipts"], [self.report(i) for i in sorted(self.parts)])
+
     def test_fewer_positions_than_support_sets(self):
         work = dict(self.work, cases=[
             {"id": "left", "ms": 1}, {"id": "right", "ms": 1}, {"id": "both", "ms": 10},
