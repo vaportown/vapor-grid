@@ -18,6 +18,8 @@ import time
 from types import MappingProxyType
 
 DAY_MS = 86_400_000
+INVENTORY_LIMIT = 2 * 1024**2
+MATRIX_LIMIT = 480 * 1024
 Execute = Callable[[int], dict]
 Serve = Callable[[Execute], None]
 
@@ -61,10 +63,12 @@ def unique_fields(pairs):
     return fields
 
 
+def encode(obj):
+    return json.dumps(obj, separators=(",", ":")).encode()
+
+
 def grid_json(grid, args, obj):
-    output = subprocess.check_output(
-        [grid, *args], input=json.dumps(obj, separators=(",", ":")).encode()
-    )
+    output = subprocess.check_output([grid, *args], input=encode(obj))
     return json.loads(output, object_pairs_hook=unique_fields)
 
 
@@ -101,29 +105,108 @@ def separate_shared(groups, count, base, costs):
         options.append(split(groups[-1]))
 
 
-def grouped_inventory(grid, work, count, workers, base, costs):
-    """Keep cases with the same eligible workers together when positions permit."""
+def shard_cost(names, row):
+    if all(row[k] is not None for k in names):
+        return sum(row[k] for k in names)
+    return None
+
+
+def forecast(grid, workers, costs, parts):
+    """Estimate finish time and the largest startup among the selected slots."""
+    cases = []
+    for part in parts:
+        times = []
+        for worker, row in zip(workers, costs):
+            ms = shard_cost(part["cases"], row)
+            times.append(None if ms is None else min(DAY_MS, ms + worker.overhead_ms))
+        cases.append({"id": str(part["shard"]), "ms": times})
+    request = {
+        "revision": parts[0]["revision"],
+        "workers": [{"ready_ms": w.ready_ms, "time_percent": 100} for w in workers],
+        "cases": cases,
+    }
+    placed = grid_json(grid, ["matrix", str(len(workers))], request)["include"]
+    used = (workers[p["shard"] - 1] for p in placed)
+    return max(p["estimated_ms"] for p in placed), max(w.ready_ms + w.overhead_ms for w in used)
+
+
+def grouped_inventory(grid, work, count, workers, base, costs, parts):
+    """Keep every eligible backup when splitting a group by worker speed."""
     by_support = {}
     for name in sorted(base):
         slots = tuple(i for i, times in enumerate(costs) if times[name] is not None)
         require(slots, f"no worker can run case {name}")
         by_support.setdefault(slots, []).append(name)
-    if len(by_support) == 1:
-        return work
     groups = list(by_support.values())
+
+    def partition(inventory):
+        return grid_json(grid, ["matrix", str(count)], inventory)["include"]
+
+    def placement(*, optional):
+        # The optional comparison charges the first shard at connection time.
+        delays = [w.ready_ms + (w.overhead_ms if optional else 0) for w in workers]
+        provisional = dict(
+            work,
+            workers=[{"ready_ms": min(DAY_MS, t), "time_percent": 100} for t in delays],
+            cases=[{"id": k, "ms": [row[k] for row in costs]} for k in base],
+        )
+        if optional and len(encode(provisional)) > INVENTORY_LIMIT:
+            return []
+        return grid_json(grid, ["matrix", str(len(workers))], provisional)["include"]
+
     if len(groups) > count:
         # One provisional position per worker guarantees a common destination
         # for every group. The live scheduler can pick any eligible worker.
-        provisional = dict(
-            work,
-            workers=[{"ready_ms": w.ready_ms, "time_percent": 100} for w in workers],
-            cases=[{"id": k, "ms": [row[k] for row in costs]} for k in base],
-        )
-        parts = grid_json(grid, ["matrix", str(len(workers))], provisional)["include"]
-        groups = [part["cases"] for part in parts]
+        groups = [part["cases"] for part in placement(optional=False)]
         if len(groups) < count:
             separate_shared(groups, count, base, costs)
+        inventory = split_groups(work, count, base, groups)
+        return inventory, partition(inventory), False
 
+    inventory = work if len(groups) == 1 else split_groups(work, count, base, groups)
+    original = parts if inventory is work else partition(inventory)
+    fallback = inventory, original, False
+    if len(groups) == count or len(base) <= count:
+        return fallback
+    if not any(len(slots) > 1 and len(names) > 1 for slots, names in by_support.items()):
+        return fallback
+    if all(row == costs[0] for row in costs) and len({(w.ready_ms, w.overhead_ms) for w in workers}) == 1:
+        return fallback
+
+    # Both optional matrices list every name once and at most count parts.
+    # Bound the output with a full-width time and shard number in every part.
+    empty = dict(parts[0], cases=[], estimated_ms=2**64 - 1, shard=count)
+    if len(encode({"include": [empty] * count})) + len(encode(list(base))) > MATRIX_LIMIT:
+        return fallback
+
+    # Split each support set by the worker the case matrix prefers. Never
+    # combine different support sets to make this optional split fit.
+    placed = placement(optional=True)
+    if not placed:
+        return fallback
+    owners = {k: p["shard"] for p in placed for k in p["cases"]}
+    candidate = []
+    for group in groups:
+        buckets = {}
+        for k in group:
+            buckets.setdefault(owners[k], []).append(k)
+        candidate.extend(buckets.values())
+    if not len(groups) < len(candidate) <= count:
+        return fallback
+    alternative = split_groups(work, count, base, candidate)
+    if len(encode(alternative)) > INVENTORY_LIMIT:
+        return fallback
+    trial = partition(alternative)
+    before, _ = forecast(grid, workers, costs, original)
+    after, startup = forecast(grid, workers, costs, trial)
+    # A worker can arrive late. Keep the ordinary split unless the saving
+    # can absorb one more startup and a shard's overhead on any chosen slot.
+    if after + startup < before:
+        return alternative, trial, True
+    return fallback
+
+
+def split_groups(work, count, base, groups):
     # Give each group a position, then divide the heaviest remaining loads.
     # Positions here are shard numbers. No connection has been opened.
     weights = [sum(base[k] for k in group) for group in groups]
@@ -145,7 +228,11 @@ def grouped_inventory(grid, work, count, workers, base, costs):
 
 
 class Schedule:
-    """One thread owns pending shards, assignments, and receipts."""
+    """One thread owns pending shards, assignments, and receipts.
+
+    With group_by_support=True, let Grid compare groups based on worker
+    timings before connecting. Use schedule.work for shard and verify.
+    """
 
     def __init__(self, grid, work, count, workers, *, group_by_support=False):
         workers = tuple(workers)
@@ -160,7 +247,7 @@ class Schedule:
         self._used = False
         # Detach both inputs before the first call to Grid. A caller can edit
         # the original dictionaries while the matrix process is running.
-        self._inventory = json.dumps(work, separators=(",", ":"))
+        self._inventory = encode(work)
         work = self.work
         require("workers" not in work, "use an inventory without fixed worker positions")
         self.workers = tuple(worker.snapshot() for worker in workers)
@@ -181,11 +268,13 @@ class Schedule:
             )
             estimates.append(costs)
 
+        self._timed_split = False
         if group_by_support:
-            grouped = grouped_inventory(grid, work, count, self.workers, base, estimates)
+            grouped, parts, self._timed_split = grouped_inventory(
+                grid, work, count, self.workers, base, estimates, parts
+            )
             if grouped is not work:
-                parts = grid_json(grid, ["matrix", str(count)], grouped)["include"]
-                self._inventory = json.dumps(grouped, separators=(",", ":"))
+                self._inventory = encode(grouped)
         self.revision = work["revision"]
         self.pending = {p["shard"]: p for p in parts}
         self.running = {}
@@ -200,8 +289,8 @@ class Schedule:
         for slot, costs in enumerate(estimates):
             durations = {}
             for k, part in self.pending.items():
-                if all(costs[c] is not None for c in part["cases"]):
-                    durations[k] = sum(costs[c] for c in part["cases"])
+                if (ms := shard_cost(part["cases"], costs)) is not None:
+                    durations[k] = ms
                     self.eligible[k].add(slot)
             self.costs.append(durations)
             if durations:
@@ -298,10 +387,21 @@ class Schedule:
             selected = {slot for slot, _ in preview}
             for slot in self.unopened - selected:
                 del available[slot]
-        return self._assignments(now, active, candidates, available)
+        assigned = self._assignments(now, active, candidates, available)
+        if self._timed_split and assigned and self.idle and len(self.pending) > 1:
+            # A late worker could return during the next shard. Only reorder
+            # work if the same slots can start. Never open an extra connection.
+            overdue = (self.arriving | self.running.keys()) - available.keys()
+            if overdue:
+                returned = available | dict.fromkeys(overdue, now)
+                preview = self._assignments(now, active, candidates, returned)
+                if {i for i, _ in assigned} == {i for i, _ in preview}:
+                    return preview
+        return assigned
 
     def _assignments(self, now, active, candidates, available):
         slots = sorted(available)
+        alternatives = active if self._timed_split else slots
         # An overdue worker may be the only one that can run a shard. Wait
         # for its reply without holding up work that other slots can take.
         ready = [k for k in self.pending if not self.eligible[k].isdisjoint(available)]
@@ -328,10 +428,10 @@ class Schedule:
             def priority(k):
                 own = self.duration(slot, k)
                 others = [
-                    self.duration(i, k) for i in slots if i != slot and i in self.eligible[k]
+                    self.duration(i, k) for i in alternatives if i != slot and i in self.eligible[k]
                 ]
-                # A late slot has no forecast, but it can take shared work
-                # when it arrives. Finish this slot's exclusive work first.
+                # A late slot can take a shard it runs faster when it returns.
+                # Choose this slot's best work first without waiting for it.
                 exclusive = self.eligible[k].intersection(active) == {slot}
                 return exclusive, min(others, default=own) - own, own, -k
 
@@ -499,7 +599,7 @@ def _run(schedule):
     report = {"work": work, "receipts": [schedule.receipts[k] for k in sorted(schedule.receipts)]}
     subprocess.run(
         [grid, "verify", str(count)],
-        input=json.dumps(report, separators=(",", ":")).encode(),
+        input=encode(report),
         stdout=subprocess.DEVNULL,
         check=True,
     )

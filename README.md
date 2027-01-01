@@ -211,6 +211,10 @@ report = plan.run()
 
 This example uses one local slot per timing dictionary and a shared test command in `driver`. Supply an inventory without `workers`. Give each adapter the same `plan.work` for `shard`. The schedule verifies the receipts against that inventory. Each inventory Grid builds must fit within 2 MiB, including the timing rows. Reduce the number of shards, workers, or cases if a matrix exceeds the limit.
 
+Two workers can run the same cases at different speeds. Suppose the first takes 5 ms each for `a` and `b` and 500 ms each for `c` and `d`. The second has the opposite times. With two shards, equal inventory durations, and no startup cost, `group_by_support=True` can group `a` with `b` and `c` with `d`. Both workers stay eligible for both shards.
+
+When shard positions permit, the example compares this split with grouping by eligibility alone. It uses the new split only if the estimated saving exceeds the largest sum of `ready_ms` and `overhead_ms` among the workers it expects to use. The extra matrix calls take time. For short tests or uncertain estimates, compare a run with the option off.
+
 If there are more groups than shards, Grid combines cases that share an eligible worker. It uses spare shard positions to separate the cases another worker can take. Both parts can run on the original worker. This gives Grid more options when a worker declines. If a worker takes longer than its estimate, the split can also delay the last result.
 
 Shard membership stays fixed during the run. If the last eligible worker for a pending shard leaves, the run fails. Use the fixed matrix above when a workflow assigns positions by platform.
