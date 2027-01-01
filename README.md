@@ -196,7 +196,22 @@ To connect other computers, supply a trusted `Worker` adapter for each slot in P
 
 By default, a worker can run every case. To restrict it, set `case_ms` on that worker to a Python dictionary with an entry for every case. For example, `{"desktop": None, "linux": 9000, "codec": 1000}` lets a Linux worker take the last two tests at the stated times in milliseconds. A shard containing `desktop` needs a different worker. The adapter must enforce the same restrictions.
 
-If a shard combines tests that no one worker can run together, dispatch stops before connecting. For up to 64 cases, request one shard per case to separate them. Use the fixed matrix above when a workflow assigns positions by platform. If the last worker for a pending shard leaves, the run fails.
+If a shard combines tests that no one worker can run together, dispatch stops before connecting. For up to 64 cases, you can request one shard per case. To split 96 cases into eight shards, group cases by the workers that can run them. In Python, prepare a schedule before connecting your adapters.
+
+```python
+from examples.dispatch import Schedule, Worker, grid_json
+
+def execute(k):
+    return grid_json(grid, ["shard", "8", str(k), "--", *driver], plan.work)
+
+workers = [Worker(lambda serve: serve(execute), case_ms=row) for row in timings]
+plan = Schedule(grid, work, 8, workers, group_by_support=True)
+report = plan.run()
+```
+
+This example uses one local slot per timing dictionary and a shared test command in `driver`. Supply an inventory without `workers`. Give each adapter the same `plan.work` for `shard`. The schedule verifies the receipts against that inventory. Each inventory Grid builds must fit within 2 MiB, including the timing rows. Reduce the number of shards, workers, or cases if a matrix exceeds the limit.
+
+If there are more groups than shards, Grid combines cases that share an eligible worker. Shard membership stays fixed during the run. If the last eligible worker for a pending shard leaves, the run fails. Use the fixed matrix above when a workflow assigns positions by platform.
 
 ## Join a GitHub Actions run
 
