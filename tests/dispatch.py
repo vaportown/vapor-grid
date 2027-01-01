@@ -612,6 +612,74 @@ class Dispatch(unittest.TestCase):
                 dispatch(GRID, self.work, 8, [worker])
         self.assertEqual(samples, [83] * 8)
 
+    def test_release_a_slot_while_other_platforms_have_pending_work(self):
+        # A connection on the other platform needs the same reservation.
+        # Only one of the two can hold it at a time.
+        freed = threading.Event()
+        first = set(self.parts[1]["cases"])
+
+        def connect(serve):
+            def run(k):
+                self.assertEqual(k, 1)
+                return self.report(k)
+
+            serve(run)
+            freed.set()
+
+        def join(serve):
+            self.assertTrue(freed.wait(10), "idle slot held the reservation")
+            serve(self.report)
+
+        local = {c["id"]: 10 if c["id"] in first else None for c in self.work["cases"]}
+        other = {k: 20 if ms is None else None for k, ms in local.items()}
+        workers = [Worker(connect, case_ms=local), Worker(join, case_ms=other)]
+        report = dispatch(GRID, self.work, 8, workers)
+        self.assertEqual(report["receipts"], [self.report(i) for i in sorted(self.parts)])
+
+    def test_late_idle_connection_can_close_before_the_last_result(self):
+        started, closed = threading.Event(), threading.Event()
+        work = dict(self.work, cases=self.work["cases"][:1])
+        part, = grid_json(GRID, ["matrix", "2"], work)["include"]
+        self.parts = {part["shard"]: part}
+
+        def run(k):
+            started.set()
+            self.assertTrue(closed.wait(10), "unused connection held for a running shard")
+            return self.report(k)
+
+        def late(serve):
+            self.assertTrue(started.wait(10))
+            serve(lambda k: self.fail("repeated shard"))
+            closed.set()
+
+        report = dispatch(GRID, work, 2, [Worker(lambda serve: serve(run)), Worker(late)])
+        self.assertEqual(report["receipts"], [self.report(part["shard"])])
+
+    def test_failed_early_cleanup_stops_the_run(self):
+        # The second connection can join only after the cleanup error.
+        failed = threading.Event()
+        first = set(self.parts[1]["cases"])
+        started = []
+
+        class Traced(Queue):
+            def put(self, value):
+                super().put(value)
+                if isinstance(value, tuple) and value[0] == "error":
+                    failed.set()
+
+        def one(serve):
+            serve(self.report)
+            raise RuntimeError("cleanup failed")
+
+        def two(serve):
+            self.assertTrue(failed.wait(10))
+            serve(started.append)
+
+        times = {c["id"]: 10 if c["id"] in first else None for c in self.work["cases"]}
+        with patch("dispatch.Queue", Traced), self.assertRaisesRegex(RuntimeError, "cleanup failed"):
+            dispatch(GRID, self.work, 8, [Worker(one, case_ms=times), Worker(two)])
+        self.assertEqual(started, [])
+
     def test_cleanup_must_succeed(self):
         def fail_on_close(serve):
             serve(self.report)
