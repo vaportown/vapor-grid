@@ -1,0 +1,383 @@
+"""Exercise the example with synthetic workers and the packaged Grid executable."""
+
+import json
+import os
+from pathlib import Path
+from queue import Queue
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "examples"))
+from dispatch import Schedule, Unavailable, Worker, dispatch, grid_json
+
+GRID = str(Path(sys.argv.pop(1)).resolve())
+SCRIPT = ROOT / "examples" / "dispatch.py"
+
+
+def inventory():
+    return {
+        "revision": "a" * 40,
+        "context": "fixture",
+        "cases": [{"id": f"case-{i}", "ms": 100} for i in range(16)],
+    }
+
+
+def assign(plan, now):
+    proposed = plan.propose(now)
+    for slot, k in proposed:
+        plan.start(slot, k, now)
+    return proposed
+
+
+class Dispatch(unittest.TestCase):
+    def setUp(self):
+        self.work = inventory()
+        matrix = subprocess.check_output(
+            [GRID, "matrix", "8"], input=json.dumps(self.work), text=True
+        )
+        self.parts = {p["shard"]: p for p in json.loads(matrix)["include"]}
+
+    def report(self, k):
+        part = self.parts[k]
+        return {
+            "revision": part["revision"],
+            "plan": part["plan"],
+            "shard": k,
+            "cases": [{"id": name, "status": "passed"} for name in part["cases"]],
+        }
+
+    def test_late_worker_takes_more_work_while_a_sibling_is_busy(self):
+        busy, released = threading.Event(), threading.Event()
+        slow, fast = [], []
+
+        def hold(k):
+            slow.append(k)
+            busy.set()
+            self.assertTrue(released.wait(10))
+            return self.report(k)
+
+        def take(k):
+            fast.append(k)
+            if len(fast) == 5:
+                released.set()
+            return self.report(k)
+
+        def join(serve):
+            self.assertTrue(busy.wait(10))
+            serve(take)
+
+        workers = [Worker(lambda serve: serve(hold)), Worker(join, ready_ms=250)]
+        result = dispatch(GRID, self.work, 8, workers)
+        self.assertGreater(len(fast), len(slow))
+        self.assertCountEqual(slow + fast, self.parts.keys())
+        self.assertEqual(result["receipts"], [self.report(i) for i in sorted(self.parts)])
+
+    def test_replans_only_unstarted_shards_with_per_worker_costs(self):
+        favored = set(self.parts[2]["cases"])
+        costs = {c["id"]: 1 if c["id"] in favored else 5000 for c in self.work["cases"]}
+        plan = Schedule(GRID, self.work, 8, [Worker(None), Worker(None, case_ms=costs)])
+        plan.arriving.clear()
+        plan.idle.update([0, 1])
+        assigned = dict(assign(plan, 0))
+        self.assertEqual(assigned[1], 2)
+        plan.finish(1, self.report(2), 3)
+        self.assertNotIn(assigned[0], plan.pending)
+        self.assertNotIn(2, plan.pending)
+        self.assertEqual(assign(plan, 4), [])
+        self.assertIn(0, plan.running)
+        self.assertEqual(plan.next_change(4), 200)
+        self.assertEqual(assign(plan, 200)[0][0], 1)
+        self.assertIn(0, plan.running)
+
+    def test_a_late_connection_cannot_block_a_ready_slot(self):
+        costs = {c["id"]: 1 for c in self.work["cases"]}
+        plan = Schedule(GRID, self.work, 8, [Worker(None), Worker(None, ready_ms=10, case_ms=costs)])
+        plan.arriving.remove(0)
+        plan.idle.add(0)
+        self.assertEqual(assign(plan, 0), [])
+        self.assertTrue(assign(plan, 50))
+        self.assertIn(1, plan.arriving)
+        self.assertIsNone(plan.next_change(50))
+
+    def test_idle_slot_wakes_without_a_worker_message(self):
+        first = threading.Event()
+        costs = {c["id"]: 1 for c in self.work["cases"]}
+
+        def late(serve):
+            self.assertTrue(first.wait(5))
+            serve(self.report)
+
+        def local(k):
+            first.set()
+            return self.report(k)
+
+        result = dispatch(GRID, self.work, 8, [
+            Worker(lambda serve: serve(local)), Worker(late, ready_ms=50, case_ms=costs)
+        ])
+        self.assertEqual(len(result["receipts"]), 8)
+
+    def test_broken_adapter_cannot_report_success(self):
+        def reconnect(serve):
+            serve(self.report)
+            serve(self.report)
+
+        def swallow(serve):
+            try:
+                serve(lambda k: 1 / 0)
+            except ZeroDivisionError:
+                return
+
+        for connect in (lambda serve: None, reconnect, swallow):
+            with self.assertRaisesRegex(ValueError, "worker"):
+                dispatch(GRID, self.work, 8, [Worker(connect)])
+
+    def test_release_a_busy_worker_between_assignments(self):
+        taken = []
+        released = threading.Event()
+
+        def once(k):
+            taken.append(k)
+            return self.report(k)
+
+        def replacement(serve):
+            self.assertTrue(released.wait(10))
+            serve(self.report)
+
+        def done():
+            released.set()
+            return False
+
+        limited = Worker(lambda serve: serve(once), available=done)
+        result = dispatch(GRID, self.work, 8, [limited, Worker(replacement)])
+        self.assertEqual(len(taken), 1)
+        self.assertEqual(len(result["receipts"]), 8)
+        with self.assertRaisesRegex(ValueError, "no available workers"):
+            dispatch(GRID, self.work, 8, [limited])
+        self.assertEqual(len(taken), 2)
+        with self.assertRaisesRegex(ValueError, "availability"):
+            dispatch(GRID, self.work, 8, [Worker(limited.connect, available=lambda: "no")])
+
+    def test_decline_before_start(self):
+        def decline(serve):
+            raise Unavailable()
+
+        available = Worker(lambda serve: serve(self.report))
+        result = dispatch(GRID, self.work, 8, [available, Worker(decline)])
+        self.assertEqual(len(result["receipts"]), 8)
+        with self.assertRaisesRegex(ValueError, "no available"):
+            dispatch(GRID, self.work, 8, [Worker(decline)])
+
+    def test_lost_reply_never_replays_a_launch(self):
+        for error in (Unavailable, EOFError, KeyboardInterrupt):
+            with self.subTest(error=error):
+                seen = []
+
+                def lose(k):
+                    seen.append(k)
+                    raise error()
+
+                with self.assertRaises(error):
+                    dispatch(GRID, self.work, 8, [Worker(lambda serve: serve(lose))])
+                self.assertEqual(len(seen), 1)
+
+    def test_stop_before_handing_out_a_plan_that_raced_a_failure(self):
+        for error in (EOFError, ValueError):
+            with self.subTest(error=error):
+                running = threading.Event()
+                planning = threading.Event()
+                reported = threading.Event()
+                started = []
+
+                class Traced(Queue):
+                    def put(self, value):
+                        super().put(value)
+                        if isinstance(value, tuple) and value[0] in ("finish", "error"):
+                            reported.set()
+
+                def plan(grid, args, obj):
+                    if "workers" in obj and running.is_set():
+                        planning.set()
+                        self.assertTrue(reported.wait(10))
+                    return grid_json(grid, args, obj)
+
+                def fail(k):
+                    started.append(k)
+                    running.set()
+                    self.assertTrue(planning.wait(10))
+                    if error is EOFError:
+                        raise EOFError()
+                    return dict(self.report(k), plan="unrelated")
+
+                def join(serve):
+                    self.assertTrue(running.wait(10))
+                    serve(started.append)
+
+                workers = [Worker(lambda serve: serve(fail)), Worker(join)]
+                with patch("dispatch.grid_json", plan), patch("dispatch.Queue", Traced):
+                    with self.assertRaises(error):
+                        dispatch(GRID, self.work, 8, workers)
+                self.assertEqual(len(started), 1)
+
+    def test_an_assignment_waiting_in_an_inbox_stops_on_failure(self):
+        waiting = threading.Event()
+        failed = threading.Event()
+        lock = threading.Lock()
+        assigned = []
+        started = []
+
+        class Delayed(Queue):
+            def get(self, *args, **kwargs):
+                value = super().get(*args, **kwargs)
+                if isinstance(value, dict):
+                    with lock:
+                        assigned.append(value["shard"])
+                        second = len(assigned) == 2
+                    if second:
+                        waiting.set()
+                        if not failed.wait(10):
+                            raise AssertionError("no failure reported")
+                return value
+
+            def put(self, value):
+                super().put(value)
+                if isinstance(value, tuple) and value[0] == "error":
+                    failed.set()
+
+        def fail(k):
+            started.append(k)
+            self.assertTrue(waiting.wait(10))
+            raise EOFError()
+
+        with patch("dispatch.Queue", Delayed), self.assertRaises(EOFError):
+            dispatch(GRID, self.work, 8, [Worker(lambda serve: serve(fail))] * 2)
+        self.assertEqual(len(assigned), 2)
+        self.assertEqual(started, assigned[:1])
+
+    def test_speed_samples_exclude_planning_and_admission(self):
+        ms = 0
+        samples = []
+        finish = Schedule.finish
+
+        def timed(slot_plan, slot, receipt, took):
+            samples.append(took)
+            finish(slot_plan, slot, receipt, took)
+
+        def execute(k):
+            nonlocal ms
+            ms += 83
+            return self.report(k)
+
+        def available():
+            nonlocal ms
+            ms += 400
+            return True
+
+        def slow_plan(*args):
+            nonlocal ms
+            ms += 500
+            return grid_json(*args)
+
+        worker = Worker(lambda serve: serve(execute), available=available)
+        with patch("dispatch.time") as clock, patch.object(Schedule, "finish", timed):
+            clock.monotonic_ns.side_effect = lambda: ms * 1_000_000
+            with patch("dispatch.grid_json", slow_plan):
+                dispatch(GRID, self.work, 8, [worker])
+        self.assertEqual(samples, [83] * 8)
+
+    def test_cleanup_must_succeed(self):
+        def fail_on_close(serve):
+            serve(self.report)
+            raise RuntimeError("unconfirmed cleanup")
+
+        with self.assertRaisesRegex(RuntimeError, "cleanup"):
+            dispatch(GRID, self.work, 8, [Worker(fail_on_close)])
+
+    def test_changed_or_incomplete_receipts_stop_dispatch(self):
+        for change in (
+            "revision", "plan", "shard", "missing", "repeated", "skipped",
+            "unknown", "case_field", "boolean", "absent", "null",
+        ):
+            with self.subTest(change=change):
+                seen = []
+
+                def wrong(k):
+                    seen.append(k)
+                    receipt = self.report(k)
+                    if change == "missing":
+                        receipt["cases"].pop()
+                    elif change == "repeated":
+                        receipt["cases"].append(receipt["cases"][0])
+                    elif change == "skipped":
+                        receipt["cases"][0]["status"] = "skipped"
+                    elif change == "case_field":
+                        receipt["cases"][0]["extra"] = 1
+                    elif change == "boolean":
+                        receipt["shard"] = True
+                    elif change == "absent":
+                        del receipt["plan"]
+                    elif change == "null":
+                        return None
+                    else:
+                        receipt[change] = "changed"
+                    return receipt
+
+                with self.assertRaisesRegex(ValueError, "receipt"):
+                    dispatch(GRID, self.work, 8, [Worker(lambda serve: serve(wrong))])
+                self.assertEqual(len(seen), 1)
+
+    def test_reject_incompatible_plans_before_connecting(self):
+        def forbidden(serve):
+            self.fail("unexpected connection")
+
+        for work, count, worker in [
+            (self.work, 0, Worker(forbidden)),
+            (self.work, 65, Worker(forbidden)),
+            (dict(self.work, workers=[]), 8, Worker(forbidden)),
+            (self.work, 8, Worker(forbidden, case_ms={"other": 5})),
+            (self.work, 8, Worker(forbidden, ready_ms=-1)),
+        ]:
+            with self.assertRaises(ValueError):
+                dispatch(GRID, work, count, [worker])
+
+    def test_local_command_and_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve() / "repo"
+            repo.mkdir()
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "VAPOR_GRID"))}
+            env.update(
+                HOME=tmp,
+                USERPROFILE=tmp,
+                VAPOR_GRID_STATE=str(repo.parent / "queue"),
+                VAPOR_GRID_LOAD="0",
+                VAPOR_GRID_SQUEEZE="0",
+                VAPOR_GRID_MAX_WAIT="5",
+            )
+
+            def run(*cmd, data="", status=0):
+                p = subprocess.run(
+                    cmd, input=data, cwd=repo, env=env, text=True, capture_output=True, timeout=30
+                )
+                self.assertEqual(p.returncode, status, p.stderr)
+                return p.stdout.strip()
+
+            run("git", "init", "-q")
+            run("git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                "commit", "--allow-empty", "-qm", "fixture")
+            work = dict(self.work, revision=run("git", "rev-parse", "HEAD"))
+            invoke = [sys.executable, "-ISB", SCRIPT, GRID, "2", "4", "--",
+                      sys.executable, "-ISB", "-c"]
+            driver = "import sys;[print('grid-case ok', c) for c in sys.argv[1:]]"
+            report = run(*invoke, driver, data=json.dumps(work))
+            self.assertEqual(run(GRID, "verify", "4", data=report), "All 16 cases passed once.")
+            self.assertEqual(run(*invoke, "pass", data=json.dumps(work), status=1), "")
+            duplicate = '{"cases":[],' + json.dumps(work)[1:]
+            self.assertEqual(run(*invoke, driver, data=duplicate, status=1), "")
+
+
+if __name__ == "__main__":
+    unittest.main()

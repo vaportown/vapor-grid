@@ -1,0 +1,319 @@
+"""Run a fixed Grid inventory on interchangeable workers that finish at different times.
+
+Use Python 3.11+ and native Grid 2027.1.1+2 or later. The command line starts
+local workers. To supply your own trusted connections, call dispatch() with
+one Worker per slot. A worker owns its checkout, driver, and admission checks.
+"""
+
+from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import json
+import math
+from queue import Empty, Queue
+import subprocess
+import sys
+from threading import Event
+import time
+
+DAY_MS = 86_400_000
+Execute = Callable[[int], dict]
+Serve = Callable[[Execute], None]
+
+
+class Unavailable(Exception):
+    """An adapter may decline before calling serve. A lost reply stops the run."""
+
+
+@dataclass(frozen=True)
+class Worker:
+    """Call serve(execute) once when ready. Return only after cleanup.
+
+    execute(k) runs Grid shard k against the original inventory and returns
+    its parsed receipt. Set timeouts on your transport. Every slot must accept
+    every shard. After each result, available() can return False to release
+    the slot. Estimates in milliseconds affect placement only.
+    """
+
+    connect: Callable[[Serve], None]
+    ready_ms: int = 0
+    overhead_ms: int = 0
+    case_ms: Mapping[str, int] | None = None
+    available: Callable[[], bool] | None = None
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    require(len(fields) == len(pairs), "repeated JSON field")
+    return fields
+
+
+def grid_json(grid, args, obj):
+    output = subprocess.check_output(
+        [grid, *args], input=json.dumps(obj, separators=(",", ":")).encode()
+    )
+    return json.loads(output, object_pairs_hook=unique_fields)
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+class Schedule:
+    """One thread owns pending shards, assignments, and receipts."""
+
+    def __init__(self, grid, work, count, workers):
+        require(
+            type(count) is int and 1 <= len(workers) <= count <= 64,
+            "choose 1 to 64 shards and no more slots than shards",
+        )
+        require("workers" not in work, "use an inventory without fixed worker positions")
+        self.grid = grid
+        self.revision = work["revision"]
+        parts = grid_json(grid, ["matrix", str(count)], work)["include"]
+        self.pending = {p["shard"]: p for p in parts}
+        self.running = {}
+        self.receipts = {}
+        self.workers = workers
+        self.arriving = set(range(len(workers)))
+        self.idle = set()
+        self.ratios = [[] for _ in workers]
+        self.costs = []
+        base = {case["id"]: case["ms"] for case in work["cases"]}
+        for worker in workers:
+            costs = base if worker.case_ms is None else worker.case_ms
+            require(
+                all(
+                    type(ms) is int and 0 <= ms <= DAY_MS
+                    for ms in (worker.ready_ms, worker.overhead_ms)
+                )
+                and costs.keys() == base.keys()
+                and all(type(ms) is int and 1 <= ms <= DAY_MS for ms in costs.values()),
+                "provide timings for every case on every worker",
+            )
+            self.costs.append({p["shard"]: sum(costs[c] for c in p["cases"]) for p in parts})
+
+    def duration(self, slot, shard):
+        # Give recent observations more weight than the starting estimate.
+        samples = self.ratios[slot][-2:]
+        scale = (1 + 3 * sum(samples)) / (1 + 3 * len(samples))
+        duration = math.ceil(self.costs[slot][shard] * scale)
+        return min(DAY_MS, self.workers[slot].overhead_ms + duration)
+
+    def expected(self, now):
+        # After a missed estimate, wait for an actual ready or finish message
+        # before counting this slot again. Never take back a running shard.
+        for slot in self.arriving:
+            ready = self.workers[slot].ready_ms
+            if ready > now:
+                yield slot, ready
+        for slot, (_, start, duration) in self.running.items():
+            if start + duration > now:
+                yield slot, start + duration
+
+    def next_change(self, now):
+        if self.pending and self.idle:
+            return min((t for _, t in self.expected(now)), default=None)
+        return None
+
+    def propose(self, now):
+        if not self.pending or not self.idle:
+            return []
+        # The second matrix places whole shard numbers. Its estimates can
+        # change after every completion without changing the plan to verify.
+        available = dict.fromkeys(self.idle, now)
+        available.update(self.expected(now))
+        slots = sorted(available)
+        request = {
+            "revision": self.revision,
+            "workers": [{"ready_ms": available[i] - now, "time_percent": 100} for i in slots],
+            "cases": [
+                {"id": str(k), "ms": [self.duration(i, k) for i in slots]}
+                for k in self.pending
+            ],
+        }
+        plan = grid_json(self.grid, ["matrix", str(len(slots))], request)["include"]
+        assignments = []
+        for group in plan:
+            slot = slots[group["shard"] - 1]
+            if slot not in self.idle:
+                continue
+
+            def priority(k):
+                own = self.duration(slot, k)
+                other = min((self.duration(i, k) for i in slots if i != slot), default=own)
+                return other - own, own, -k
+
+            # Offer one shard per free worker. Leave the rest available.
+            k = max(map(int, group["cases"]), key=priority)
+            assignments.append((slot, k))
+        return assignments
+
+    def start(self, slot, k, now):
+        self.idle.remove(slot)
+        self.running[slot] = k, now, self.duration(slot, k)
+        return self.pending.pop(k)
+
+    @staticmethod
+    def validate(part, receipt):
+        require(
+            type(receipt) is dict
+            and receipt.keys() == {"revision", "plan", "shard", "cases"}
+            and type(receipt["shard"]) is int
+            and all(receipt[key] == part[key] for key in ("revision", "plan", "shard"))
+            and type(receipt["cases"]) is list
+            and len(receipt["cases"]) == len(part["cases"])
+            and all(
+                type(c) is dict and c.keys() == {"id", "status"}
+                and type(c["id"]) is str and c["status"] == "passed"
+                for c in receipt["cases"]
+            )
+            and sorted(c["id"] for c in receipt["cases"]) == sorted(part["cases"]),
+            "unexpected Grid receipt",
+        )
+
+    def finish(self, slot, receipt, took):
+        k, _, _ = self.running[slot]
+        elapsed = took - self.workers[slot].overhead_ms
+        self.ratios[slot].append(min(4, max(0.4, elapsed / self.costs[slot][k])))
+        self.receipts[k] = receipt
+        del self.running[slot]
+        self.idle.add(slot)
+
+
+def dispatch(grid, work, count, workers):
+    """Run each shard once. Raise on any uncertain launch, result, or cleanup."""
+    schedule = Schedule(grid, work, count, workers)
+    started = time.monotonic_ns()
+    inboxes = [Queue() for _ in workers]
+    updates = Queue()
+    cancelled = Event()
+
+    def elapsed():
+        return (time.monotonic_ns() - started) // 1_000_000
+
+    def worker(i):
+        connected = False
+        stopped = False
+
+        def consume(execute):
+            while (part := inboxes[i].get()) is not None:
+                if cancelled.is_set():
+                    break
+                start = elapsed()
+                receipt = execute(part["shard"])
+                took = elapsed() - start
+                Schedule.validate(part, receipt)
+                check = workers[i].available
+                keep = True if check is None else check()
+                require(type(keep) is bool, "expected worker availability as a boolean")
+                updates.put(("finish" if keep else "retire", i, (receipt, took)))
+                if not keep:
+                    break
+
+        def serve(execute):
+            nonlocal connected, stopped
+            require(not connected, "a worker called serve twice")
+            connected = True
+            updates.put(("ready", i, None))
+            try:
+                consume(execute)
+            except BaseException:
+                # A transport may take time to close before connect returns.
+                cancelled.set()
+                raise
+            stopped = True
+
+        try:
+            workers[i].connect(serve)
+            require(stopped, "a worker left before completing its assignments")
+        except BaseException as error:
+            if isinstance(error, Unavailable) and not connected:
+                updates.put(("declined", i, None))
+                return
+            cancelled.set()
+            updates.put(("error", i, error))
+            raise
+
+    with ThreadPoolExecutor(max_workers=len(workers)) as executor:
+        tasks = []
+        try:
+            for i in range(len(workers)):
+                tasks.append(executor.submit(worker, i))
+            while schedule.pending or schedule.running or schedule.arriving:
+                now = elapsed()
+                proposed = schedule.propose(now)
+                # A worker may have finished or failed while Grid was planning.
+                # Discard a stale proposal before committing any assignments.
+                try:
+                    event = updates.get_nowait()
+                except Empty:
+                    if not cancelled.is_set():
+                        for slot, shard in proposed:
+                            inboxes[slot].put(schedule.start(slot, shard, elapsed()))
+                        require(schedule.running or schedule.arriving, "no available workers")
+                    deadline = schedule.next_change(now)
+                    timeout = None if deadline is None else max(0, deadline - elapsed()) / 1000
+                    try:
+                        event = updates.get(timeout=timeout)
+                    except Empty:
+                        continue
+                while True:
+                    kind, slot, result = event
+                    if kind == "error":
+                        raise result
+                    if kind in ("finish", "retire"):
+                        schedule.finish(slot, *result)
+                        if kind == "retire":
+                            schedule.idle.remove(slot)
+                    else:
+                        schedule.arriving.remove(slot)
+                        if kind == "ready":
+                            schedule.idle.add(slot)
+                    try:
+                        event = updates.get_nowait()
+                    except Empty:
+                        break
+        finally:
+            cancelled.set()
+            for inbox in inboxes:
+                inbox.put(None)
+    for task in tasks:
+        task.result()
+    report = {"work": work, "receipts": [schedule.receipts[k] for k in sorted(schedule.receipts)]}
+    subprocess.run(
+        [grid, "verify", str(count)],
+        input=json.dumps(report, separators=(",", ":")).encode(),
+        stdout=subprocess.DEVNULL,
+        check=True,
+    )
+    return report
+
+
+def main(args):
+    if len(args) < 5 or args[3] != "--":
+        raise SystemExit("use dispatch.py GRID SLOTS SHARDS -- COMMAND [ARG...]")
+    grid, slots, count, _, *command = args
+    slots, count = int(slots), int(count)
+    require(1 <= slots <= count <= 64, "choose 1 to 64 shards and no more slots than shards")
+    raw = sys.stdin.buffer.read(2 * 1024**2 + 1)
+    require(len(raw) <= 2 * 1024**2, "inventory exceeds 2 MiB")
+    work = json.loads(raw, object_pairs_hook=unique_fields)
+
+    def execute(k):
+        return grid_json(grid, ["shard", str(count), str(k), "--", *command], work)
+
+    # Only the caller chooses the executable, driver, and number of slots.
+    local = Worker(lambda serve: serve(execute))
+    report = dispatch(grid, work, count, [local] * slots)
+    print(json.dumps(report, separators=(",", ":")))
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(f"Grid exited with status {error.returncode}.") from error
+    except (ValueError, KeyError, TypeError, OSError, RecursionError) as error:
+        raise SystemExit(f"Dispatch failed. {error}") from error
