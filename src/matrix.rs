@@ -129,42 +129,12 @@ fn improve(
     }
 }
 
-// A pair of workers can compare both assignments well beyond ten cases.
-// Keep only finish times for which no other prefix is as fast on both
-// workers. A bit per case identifies the split. Fall back to the initial
-// plan if distinct durations create too many alternatives.
 fn improve_pair(cases: &[Case], mut parts: Vec<Part>, best: &mut Vec<Part>) {
-    let bound = longest(best);
-    let mut frontier = vec![(0_u64, 0_u64, 0_u64)];
-    let mut budget = 65_536;
-    for (i, case) in cases.iter().enumerate() {
-        if frontier.is_empty() || frontier.len() > budget {
-            return;
-        }
-        budget -= frontier.len();
-        let mut next = Vec::new();
-        for (a, b, mask) in frontier {
-            let left = a.max(parts[0].estimated_ms) + parts[0].cost(case);
-            let right = b.max(parts[1].estimated_ms) + parts[1].cost(case);
-            if left < bound {
-                next.push((left, b, mask));
-            }
-            if right < bound {
-                next.push((a, right, mask | (1 << i)));
-            }
-        }
-        next.sort_unstable();
-        let mut fastest = bound;
-        next.retain(|&(_, b, _)| {
-            if b >= fastest {
-                return false;
-            }
-            fastest = b;
-            true
-        });
-        frontier = next;
-    }
-    if let Some((_, _, mask)) = frontier.into_iter().min_by_key(|&(a, b, _)| a.max(b)) {
+    let ready = [parts[0].estimated_ms, parts[1].estimated_ms];
+    let costs = cases
+        .iter()
+        .map(|c| [Some(parts[0].cost(c)), Some(parts[1].cost(c))]);
+    if let Some(mask) = crate::plan::split_pair(ready, costs, longest(best)) {
         for (i, job) in cases.iter().enumerate() {
             let part = &mut parts[((mask >> i) & 1) as usize];
             part.estimated_ms = part.finish(job);

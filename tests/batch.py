@@ -125,6 +125,62 @@ class Batch(unittest.TestCase):
         self.assertTrue(all(s["outcome"] == "passed" and s["target"] == "local" for s in data))
         self.assertNotIn(str(self.home), json.dumps(data))
 
+    def test_reserve_local_slots_for_checks_without_a_fast_alternative(self):
+        jobs = []
+        for i in range(5):
+            fixed, flexible = f"fixed{i}", f"flexible{i}"
+            self.check(fixed)
+            self.check(flexible)
+            jobs.append(dict(check=fixed, on={"local": 999}))
+            jobs.append(dict(check=flexible, on={"local": 1000, "builder": 1010}))
+
+        def plan(wait):
+            out, _ = self.cli("plan", "sample", VAPOR_GRID_MAX_WAIT=wait)
+            data = json.loads(out)
+            self.assertTrue(data["complete"])
+            self.assertEqual(len(data["steps"]), len(jobs))
+            self.assertEqual(max(s["finish_ms"] for s in data["steps"]), 5050)
+            for s in data["steps"]:
+                self.assertEqual(s["target"] == "local", s["check"].startswith("fixed"))
+
+        self.batch(jobs)
+        plan("10")
+        # A slow alternative is eligible but cannot finish with the faster plan.
+        for job in jobs[::2]:
+            job["on"]["builder"] = 5000
+        self.batch(jobs[::-1])
+        plan("4.1")
+        self.assertFalse(self.marker.exists())
+
+    def test_short_checks_can_save_a_tight_batch(self):
+        jobs = []
+        for i in range(9):
+            name = f"job{i}"
+            self.check(name)
+            jobs.append(dict(check=name, on={"local": 5000 if i == 0 else 100}))
+        self.batch(jobs)
+        data = json.loads(self.cli("plan", "sample", VAPOR_GRID_MAX_WAIT="1")[0])
+        self.assertTrue(data["complete"])
+        self.assertEqual(data["steps"][-1]["check"], "job0")
+        self.assertEqual(data["steps"][-1]["start_ms"], 800)
+        self.assertFalse(self.marker.exists())
+
+    def test_two_single_slots_split_independent_checks_past_eight(self):
+        jobs = []
+        # Longest first leaves 81 ms on one slot and 77 on the other.
+        for i, ms in enumerate([32, 32, 32, 32, 8, 7, 6, 5, 4]):
+            name = f"case{i}"
+            self.check(name)
+            jobs.append(dict(check=name, on={"local": ms, "builder": ms}))
+        self.batch(jobs)
+        plan = json.loads(self.cli("plan", "sample")[0])
+        self.assertTrue(plan["complete"])
+        for target in ("local", "builder"):
+            steps = [s for s in plan["steps"] if s["target"] == target]
+            self.assertEqual(sum(s["finish_ms"] - s["start_ms"] for s in steps), 79)
+            self.assertEqual(steps[-1]["finish_ms"], 79)
+        self.assertFalse(self.marker.exists())
+
     def test_dependency_change_and_coverage_are_fail_closed(self):
         for body in [
             "pass",
