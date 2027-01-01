@@ -192,7 +192,11 @@ printf '%s\n' "$work" | python3 -ISB examples/dispatch.py "$grid" 2 8 -- \
 
 Expect `All 24 cases passed once.` Grid keeps the eight shards fixed and assigns one at a time to each worker. As a worker finishes, a second matrix places the remaining shards using the measured times. A worker can decline before joining. Losing a reply after assignment stops the run without repeating that shard.
 
-Use the example when every worker can run every case. To connect other computers, supply a trusted `Worker` adapter for each slot in Python. The adapter prepares the same clean revision, runs `shard` with the given number, and returns its receipt. If the machine gets busy, the worker’s optional `available()` callback can return `False` after a result to release that slot. Keep the fixed worker positions above for platform-specific tests. For short checks, starting extra processes can cost more than the time saved.
+To connect other computers, supply a trusted `Worker` adapter for each slot in Python. The adapter prepares the same clean revision, runs `shard` with the given number, and returns its receipt. If the machine gets busy, the worker’s optional `available()` callback can return `False` after a result to release that slot. For short checks, starting extra processes can cost more than the time saved.
+
+By default, a worker can run every case. To restrict it, set `case_ms` on that worker to a Python dictionary with an entry for every case. For example, `{"desktop": None, "linux": 9000, "codec": 1000}` lets a Linux worker take the last two tests at the stated times in milliseconds. A shard containing `desktop` needs a different worker. The adapter must enforce the same restrictions.
+
+If a shard combines tests that no one worker can run together, dispatch stops before connecting. For up to 64 cases, request one shard per case to separate them. Use the fixed matrix above when a workflow assigns positions by platform. If the last worker for a pending shard leaves, the run fails.
 
 ## Join a GitHub Actions run
 

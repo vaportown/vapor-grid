@@ -94,6 +94,105 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(assign(plan, 200)[0][0], 1)
         self.assertIn(0, plan.running)
 
+    def test_shared_and_platform_specific_shards(self):
+        def slot(exclude):
+            times = {c["id"]: 50 for c in self.work["cases"]}
+            # One unsupported case rules out the entire shard.
+            for k in exclude:
+                times[self.parts[k]["cases"][0]] = None
+            taken = []
+
+            def execute(k):
+                self.assertNotIn(k, exclude)
+                taken.append(k)
+                return self.report(k)
+
+            return Worker(lambda serve: serve(execute), case_ms=times), taken
+
+        mac, left = slot({2, 4})
+        linux, right = slot({1, 3})
+        unused = Worker(
+            lambda _: self.fail("ineligible slot connected"),
+            case_ms={c["id"]: None for c in self.work["cases"]},
+        )
+        result = dispatch(GRID, self.work, 8, [mac, linux, unused])
+        self.assertTrue({1, 3}.issubset(left))
+        self.assertTrue({2, 4}.issubset(right))
+        self.assertCountEqual(left + right, self.parts)
+        self.assertEqual(result["receipts"], [self.report(i) for i in sorted(self.parts)])
+
+    def test_incompatible_cases_in_one_shard_stop_before_connecting(self):
+        def forbidden(serve):
+            self.fail("unexpected connection")
+
+        a, b = self.parts[1]["cases"]
+        workers = [
+            Worker(forbidden, case_ms={
+                c["id"]: None if c["id"] == omit else 100 for c in self.work["cases"]
+            }) for omit in (a, b)
+        ]
+        with self.assertRaisesRegex(ValueError, "shard 1"):
+            dispatch(GRID, self.work, 8, workers)
+
+        # One shard per case separates the two tests without changing the inventory.
+        count = len(self.work["cases"])
+        parts = grid_json(GRID, ["matrix", str(count)], self.work)["include"]
+        self.parts = {p["shard"]: p for p in parts}
+
+        def split(times):
+            def execute(k):
+                name, = self.parts[k]["cases"]
+                self.assertIsNotNone(times[name])
+                return self.report(k)
+
+            return Worker(lambda serve: serve(execute), case_ms=times)
+
+        result = dispatch(GRID, self.work, count, [split(w.case_ms) for w in workers])
+        self.assertEqual(len(result["receipts"]), count)
+
+    def test_overdue_worker_keeps_exclusive_work_and_releases_shared_work(self):
+        allowed = set(self.parts[1]["cases"])
+        limited = Worker(None, case_ms={
+            c["id"]: 10 if c["id"] in allowed else None for c in self.work["cases"]
+        })
+        plan = Schedule(GRID, self.work, 8, [limited, Worker(None, ready_ms=10)])
+        plan.arriving.remove(0)
+        plan.idle.add(0)
+        self.assertEqual(assign(plan, 50), [(0, 1)])
+        plan.finish(0, self.report(1), 50)
+        self.assertEqual(assign(plan, 100), [])
+        plan.arriving.remove(1)
+        plan.idle.add(1)
+        self.assertEqual(assign(plan, 200)[0][0], 1)
+        self.assertEqual(assign(plan, 5000), [])
+        self.assertEqual(len(plan.pending), 6)
+
+    def test_losing_the_only_eligible_worker_does_not_relax_constraints(self):
+        shared = set(self.parts[1]["cases"])
+        for decline in (False, True):
+            with self.subTest(decline=decline):
+                taken = []
+
+                def one(k):
+                    taken.append(k)
+                    return self.report(k)
+
+                def join(serve):
+                    if decline:
+                        raise Unavailable()
+                    serve(one)
+
+                def limited(k):
+                    self.assertEqual(k, 1)
+                    return self.report(k)
+
+                other = Worker(lambda serve: serve(limited), case_ms={
+                    c["id"]: 1 if c["id"] in shared else None for c in self.work["cases"]
+                })
+                with self.assertRaisesRegex(ValueError, "no available workers"):
+                    dispatch(GRID, self.work, 8, [Worker(join, available=lambda: False), other])
+                self.assertEqual(len(taken), int(not decline))
+
     def test_a_late_connection_cannot_block_a_ready_slot(self):
         costs = {c["id"]: 1 for c in self.work["cases"]}
         plan = Schedule(GRID, self.work, 8, [Worker(None), Worker(None, ready_ms=10, case_ms=costs)])
@@ -340,6 +439,8 @@ class Dispatch(unittest.TestCase):
             (dict(self.work, workers=[]), 8, Worker(forbidden)),
             (self.work, 8, Worker(forbidden, case_ms={"other": 5})),
             (self.work, 8, Worker(forbidden, ready_ms=-1)),
+            (self.work, 8, Worker(forbidden, case_ms=[])),
+            (self.work, 8, Worker(forbidden, case_ms={c["id"]: False for c in self.work["cases"]})),
         ]:
             with self.assertRaises(ValueError):
                 dispatch(GRID, work, count, [worker])

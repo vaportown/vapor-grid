@@ -1,4 +1,4 @@
-"""Run a fixed Grid inventory on interchangeable workers that finish at different times.
+"""Run a fixed Grid inventory as eligible workers become free.
 
 Use Python 3.11+ and native Grid 2027.1.1+2 or later. The command line starts
 local workers. To supply your own trusted connections, call dispatch() with
@@ -30,15 +30,19 @@ class Worker:
     """Call serve(execute) once when ready. Return only after cleanup.
 
     execute(k) runs Grid shard k against the original inventory and returns
-    its parsed receipt. Set timeouts on your transport. Every slot must accept
-    every shard. After each result, available() can return False to release
-    the slot. Estimates in milliseconds affect placement only.
+    its parsed receipt. Set timeouts on your transport. After each result,
+    available() can return False to release the slot.
+
+    By default a worker accepts every case at its inventory duration.
+    Supply case_ms to give a duration in milliseconds for each case or
+    None for each unsupported one. A worker must accept a whole shard.
+    Grid skips connect when the worker cannot run any of the shards.
     """
 
     connect: Callable[[Serve], None]
     ready_ms: int = 0
     overhead_ms: int = 0
-    case_ms: Mapping[str, int] | None = None
+    case_ms: Mapping[str, int | None] | None = None
     available: Callable[[], bool] | None = None
 
 
@@ -76,23 +80,35 @@ class Schedule:
         self.running = {}
         self.receipts = {}
         self.workers = workers
-        self.arriving = set(range(len(workers)))
+        self.arriving = set()
         self.idle = set()
         self.ratios = [[] for _ in workers]
         self.costs = []
+        self.eligible = {k: set() for k in self.pending}
         base = {case["id"]: case["ms"] for case in work["cases"]}
-        for worker in workers:
+        for slot, worker in enumerate(workers):
             costs = base if worker.case_ms is None else worker.case_ms
             require(
                 all(
                     type(ms) is int and 0 <= ms <= DAY_MS
                     for ms in (worker.ready_ms, worker.overhead_ms)
                 )
+                and isinstance(costs, Mapping)
                 and costs.keys() == base.keys()
-                and all(type(ms) is int and 1 <= ms <= DAY_MS for ms in costs.values()),
-                "provide timings for every case on every worker",
+                and all(ms is None or (type(ms) is int and 1 <= ms <= DAY_MS)
+                        for ms in costs.values()),
+                "provide a duration or None for every case on every worker",
             )
-            self.costs.append({p["shard"]: sum(costs[c] for c in p["cases"]) for p in parts})
+            durations = {}
+            for k, part in self.pending.items():
+                if all(costs[c] is not None for c in part["cases"]):
+                    durations[k] = sum(costs[c] for c in part["cases"])
+                    self.eligible[k].add(slot)
+            self.costs.append(durations)
+            if durations:
+                self.arriving.add(slot)
+        for k, slots in self.eligible.items():
+            require(slots, f"no worker can run all cases in shard {k}")
 
     def duration(self, slot, shard):
         # Give recent observations more weight than the starting estimate.
@@ -118,19 +134,30 @@ class Schedule:
         return None
 
     def propose(self, now):
-        if not self.pending or not self.idle:
+        if not self.pending:
+            return []
+        active = self.idle | self.arriving | self.running.keys()
+        for k in self.pending:
+            require(not self.eligible[k].isdisjoint(active), f"no available workers for shard {k}")
+        if all(self.eligible[k].isdisjoint(self.idle) for k in self.pending):
             return []
         # The second matrix places whole shard numbers. Its estimates can
         # change after every completion without changing the plan to verify.
         available = dict.fromkeys(self.idle, now)
         available.update(self.expected(now))
         slots = sorted(available)
+        # An overdue worker may be the only one that can run a shard. Wait
+        # for its reply without holding up work that other slots can take.
+        ready = [k for k in self.pending if not self.eligible[k].isdisjoint(available)]
         request = {
             "revision": self.revision,
             "workers": [{"ready_ms": available[i] - now, "time_percent": 100} for i in slots],
             "cases": [
-                {"id": str(k), "ms": [self.duration(i, k) for i in slots]}
-                for k in self.pending
+                {
+                    "id": str(k),
+                    "ms": [self.duration(i, k) if i in self.eligible[k] else None for i in slots],
+                }
+                for k in ready
             ],
         }
         plan = grid_json(self.grid, ["matrix", str(len(slots))], request)["include"]
@@ -142,8 +169,10 @@ class Schedule:
 
             def priority(k):
                 own = self.duration(slot, k)
-                other = min((self.duration(i, k) for i in slots if i != slot), default=own)
-                return other - own, own, -k
+                others = [
+                    self.duration(i, k) for i in slots if i != slot and i in self.eligible[k]
+                ]
+                return not others, min(others, default=own) - own, own, -k
 
             # Offer one shard per free worker. Leave the rest available.
             k = max(map(int, group["cases"]), key=priority)
@@ -239,7 +268,7 @@ def dispatch(grid, work, count, workers):
     with ThreadPoolExecutor(max_workers=len(workers)) as executor:
         tasks = []
         try:
-            for i in range(len(workers)):
+            for i in sorted(schedule.arriving):
                 tasks.append(executor.submit(worker, i))
             while schedule.pending or schedule.running or schedule.arriving:
                 now = elapsed()
