@@ -1,6 +1,6 @@
 [package]
 name = "vapor-grid"
-version = "2027.1.1+4"
+version = "2027.1.1+5"
 edition = "2024"
 rust-version = "1.89"
 description = "Queue commands and run named checks over SSH"

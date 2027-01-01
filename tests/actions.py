@@ -20,7 +20,7 @@ root = Path(__file__).parent
 calls = root / "calls"
 case = os.environ["SCENARIO"]
 assert sys.argv[1:6] == ["api", "--hostname", "github.com", "--method", "GET"]
-assert len(sys.argv) == 7
+assert sys.argv[6:-1] in ([], ["--include"])
 assert sys.stdin.read() == ""
 assert os.environ.get("GH_PROMPT_DISABLED") == "1"
 for key in ("GH_HOST", "GH_REPO", "GH_DEBUG", "GH_PATH", "GH_EXTENSION", "GH_CONFIG_DIR"):
@@ -47,7 +47,7 @@ if url == prefix:
 elif url == prefix + "/actions/workflows/ci.yml/runs?event=push&head_sha=" + sha + "&per_page=2":
     active = dict(id=81, event="push", run_attempt=2, workflow_id=83, path=workflow["path"],
                   status="in_progress", conclusion=None, head_sha=sha, repository=repo, head_repository=repo)
-    if case == "nearly-finished":
+    if case in ("nearly-finished", "paced"):
         import datetime
         instant = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=9)
         active.update(run_started_at=instant.strftime("%Y-%m-%dT%H:%M:%SZ"))
@@ -69,7 +69,7 @@ elif url == run:
                   repository=repo, head_repository=repo)
     if case == "nearly-finished":
         result.update(run_started_at="2026-12-31T23:57:02Z",updated_at="2027-01-01T00:06:12Z")
-    if case == "pending":
+    if case in ("pending", "exhausted"):
         result.update(status="queued", conclusion=None)
     if case == "cancel-watch":
         result.update(status="queued", conclusion=None)
@@ -121,6 +121,17 @@ elif url.startswith(run + "/attempts/2/jobs?per_page=100&page="):
         path.write_text(path.read_text().replace("sample/tools.git", "other/tools.git"))
 else:
     raise AssertionError("unexpected API call")
+if "--include" in sys.argv:
+    import time
+    print("HTTP/2.0 200 OK")
+    print("X-Fixture: fixture-detail")
+    if case != "no-counters":
+        left = {"paced": 30, "exhausted": 7}.get(case, 4000)
+        print("X-RateLimit-Remaining:", left)
+        print("X-RateLimit-Reset:", int(time.time()) + 3600)
+        if case == "bad-limit":
+            print("x-ratelimit-remaining: 10")
+    print()
 print(json.dumps(result))
 """
 
@@ -314,6 +325,10 @@ class Actions(unittest.TestCase):
         self.assertTrue(blocked["join"])
         self.assertEqual(call(), ["covered", "manual"])
         self.assertEqual(len(self.calls.read_text().splitlines()), 1)
+        # A normal poll could catch this run in 60 seconds. With 30 reads
+        # for the next hour, the first scheduled poll exceeds 150 seconds.
+        self.assertEqual(call("paced"), ["covered", "manual"])
+        self.assertEqual(len(self.calls.read_text().splitlines()), 1)
         self.assertEqual(call("nearly-finished"), ["manual"])
         history = queue / "history.json"
         original = history.read_bytes()
@@ -466,6 +481,16 @@ if (root / "observer-pid").exists():
             with self.subTest(case=case):
                 self.cli(case)
         self.assertEqual(self.cli("pending").returncode, 75)
+
+    def test_keep_enough_reads_to_verify_the_attempt(self):
+        result = self.cli("exhausted", VAPOR_GRID_MAX_WAIT="6")
+        self.assertEqual(result.returncode, 75)
+        calls = self.calls.read_text().splitlines()
+        self.assertEqual(calls.count("repos/sample/tools/actions/runs/81"), 1)
+        self.assertFalse(any("/jobs?" in path for path in calls))
+        self.assertIn("read", result.stderr)
+        self.cli("no-counters", success=True)
+        self.cli("bad-limit")
 
     def test_local_only_and_other_origins_never_contact_github(self):
         self.cli("whole", VAPOR_GRID_LOCAL="1")
