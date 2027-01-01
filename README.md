@@ -196,22 +196,24 @@ To connect other computers, supply a trusted `Worker` adapter for each slot in P
 
 By default, a worker can run every case. To restrict it, set `case_ms` on that worker to a Python dictionary with an entry for every case. For example, `{"desktop": None, "linux": 9000, "codec": 1000}` lets a Linux worker take the last two tests at the stated times in milliseconds. A shard containing `desktop` needs a different worker. The adapter must enforce the same restrictions.
 
-If a shard combines tests that no one worker can run together, dispatch stops before connecting. For up to 64 cases, you can request one shard per case. To split 96 cases into eight shards, group cases by the workers that can run them. In Python, prepare a schedule before connecting your adapters.
+If a shard combines tests that no one worker can run together, dispatch stops before connecting. For up to 64 cases, you can request one shard per case. For a larger inventory such as 96 cases, group cases by the workers that can run them. This Python example starts with eight shards and allows up to 16. Prepare the schedule before connecting your adapters.
 
 ```python
 from examples.dispatch import Schedule, Worker, grid_json
 
 def execute(k):
-    return grid_json(grid, ["shard", "8", str(k), "--", *driver], plan.work)
+    return grid_json(grid, ["shard", str(plan.count), str(k), "--", *driver], plan.work)
 
 workers = [Worker(lambda serve: serve(execute), case_ms=row) for row in timings]
-plan = Schedule(grid, work, 8, workers, group_by_support=True)
+plan = Schedule(grid, work, 8, workers, group_by_support=True, max_shards=16)
 report = plan.run()
 ```
 
-This example uses one local slot per timing dictionary and a shared test command in `driver`. Supply an inventory without `workers`. Give each adapter the same `plan.work` for `shard`. The schedule verifies the receipts against that inventory. Each inventory Grid builds must fit within 2 MiB, including the timing rows. Reduce the number of shards, workers, or cases if a matrix exceeds the limit.
+This example uses one local slot per timing dictionary and a shared test command in `driver`. Supply an inventory without `workers`. Give each adapter the same `plan.count` and `plan.work` for `shard`. The schedule verifies the receipts against that inventory. Each inventory Grid builds must fit within 2 MiB, including the timing rows. Reduce the number of shards, workers, or cases if a matrix exceeds the limit.
 
 Two workers can run the same cases at different speeds. Suppose the first takes 5 ms each for `a` and `b` and 500 ms each for `c` and `d`. The second has the opposite times. With two shards, equal inventory durations, and no startup cost, `group_by_support=True` can group `a` with `b` and `c` with `d`. Both workers stay eligible for both shards.
+
+Use `max_shards` to let Grid try extra groups before workers connect. Suppose only the first worker can run one more case. With two shards, that case gets one and the four shared cases get the other. With a limit of three, Grid can give each fast pair a shard and keep both workers eligible for either pair. The limit adds no workers. Choose a limit from the starting count through 64, or omit it for a fixed count.
 
 When shard positions permit, the example compares this split with grouping by eligibility alone. It uses the new split only if the estimated saving exceeds the largest sum of `ready_ms` and `overhead_ms` among the workers it expects to use. The extra matrix calls take time. For short tests or uncertain estimates, compare a run with the option off.
 

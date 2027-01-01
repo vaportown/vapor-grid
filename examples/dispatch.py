@@ -130,7 +130,7 @@ def forecast(grid, workers, costs, parts):
     return max(p["estimated_ms"] for p in placed), max(w.ready_ms + w.overhead_ms for w in used)
 
 
-def grouped_inventory(grid, work, count, workers, base, costs, parts):
+def grouped_inventory(grid, work, count, workers, base, costs, parts, limit):
     """Keep every eligible backup when splitting a group by worker speed."""
     by_support = {}
     for name in sorted(base):
@@ -139,8 +139,8 @@ def grouped_inventory(grid, work, count, workers, base, costs, parts):
         by_support.setdefault(slots, []).append(name)
     groups = list(by_support.values())
 
-    def partition(inventory):
-        return grid_json(grid, ["matrix", str(count)], inventory)["include"]
+    def partition(inventory, size):
+        return grid_json(grid, ["matrix", str(size)], inventory)["include"]
 
     def placement(*, optional):
         # The optional comparison charges the first shard at connection time.
@@ -157,27 +157,40 @@ def grouped_inventory(grid, work, count, workers, base, costs, parts):
     if len(groups) > count:
         # One provisional position per worker guarantees a common destination
         # for every group. The live scheduler can pick any eligible worker.
-        groups = [part["cases"] for part in placement(optional=False)]
-        if len(groups) < count:
-            separate_shared(groups, count, base, costs)
-        inventory = split_groups(work, count, base, groups)
-        return inventory, partition(inventory), False
-
-    inventory = work if len(groups) == 1 else split_groups(work, count, base, groups)
-    original = parts if inventory is work else partition(inventory)
-    fallback = inventory, original, False
-    if len(groups) == count or len(base) <= count:
+        packed = [part["cases"] for part in placement(optional=False)]
+        if len(packed) < count:
+            separate_shared(packed, count, base, costs)
+        inventory = split_groups(work, count, base, packed)
+    else:
+        inventory = work if len(groups) == 1 else split_groups(work, count, base, groups)
+    original = parts if inventory is work else partition(inventory, count)
+    fallback = inventory, original, False, count
+    if len(groups) >= limit or len(base) <= count:
         return fallback
     if not any(len(slots) > 1 and len(names) > 1 for slots, names in by_support.items()):
         return fallback
     if all(row == costs[0] for row in costs) and len({(w.ready_ms, w.overhead_ms) for w in workers}) == 1:
         return fallback
 
-    # Both optional matrices list every name once and at most count parts.
-    # Bound the output with a full-width time and shard number in every part.
-    empty = dict(parts[0], cases=[], estimated_ms=2**64 - 1, shard=count)
-    if len(encode({"include": [empty] * count})) + len(encode(list(base))) > MATRIX_LIMIT:
+    # Each matrix lists every name once. A wider split can fit the input
+    # budget and exceed the output budget, so check both widths.
+    names_size = len(encode(list(base)))
+
+    def fits(size):
+        empty = dict(parts[0], cases=[], estimated_ms=2**64 - 1, shard=size)
+        return len(encode({"include": [empty] * size})) + names_size <= MATRIX_LIMIT
+
+    if not fits(count):
         return fallback
+
+    # Every layout must reach a worker in each support set. If even
+    # this lower bound with one extra start misses the target, stop here.
+    before = None
+    if len(groups) >= count:
+        before, _ = forecast(grid, workers, costs, original)
+        start = [w.ready_ms + w.overhead_ms for w in workers]
+        if before <= 2 * max(min(start[i] for i in slots) for slots in by_support):
+            return fallback
 
     # Split each support set by the worker the case matrix prefers. Never
     # combine different support sets to make this optional split fit.
@@ -191,18 +204,22 @@ def grouped_inventory(grid, work, count, workers, base, costs, parts):
         for k in group:
             buckets.setdefault(owners[k], []).append(k)
         candidate.extend(buckets.values())
-    if not len(groups) < len(candidate) <= count:
+    # Try only the positions these groups need. The limit does not ask
+    # for more workers or for a separate process per case.
+    size = max(count, len(candidate))
+    if len(candidate) <= len(groups) or size > limit or (size > count and not fits(size)):
         return fallback
-    alternative = split_groups(work, count, base, candidate)
+    alternative = split_groups(work, size, base, candidate)
     if len(encode(alternative)) > INVENTORY_LIMIT:
         return fallback
-    trial = partition(alternative)
-    before, _ = forecast(grid, workers, costs, original)
+    trial = partition(alternative, size)
+    if before is None:
+        before, _ = forecast(grid, workers, costs, original)
     after, startup = forecast(grid, workers, costs, trial)
     # A worker can arrive late. Keep the ordinary split unless the saving
     # can absorb one more startup and a shard's overhead on any chosen slot.
     if after + startup < before:
-        return alternative, trial, True
+        return alternative, trial, True, size
     return fallback
 
 
@@ -231,16 +248,24 @@ class Schedule:
     """One thread owns pending shards, assignments, and receipts.
 
     With group_by_support=True, let Grid compare groups based on worker
-    timings before connecting. Use schedule.work for shard and verify.
+    timings before connecting. Supply max_shards to allow extra positions
+    for cases with different costs. Use schedule.count and schedule.work
+    for shard and verify.
     """
 
-    def __init__(self, grid, work, count, workers, *, group_by_support=False):
+    def __init__(self, grid, work, count, workers, *, group_by_support=False, max_shards=None):
         workers = tuple(workers)
         require(
             type(count) is int and 1 <= len(workers) <= count <= 64,
             "choose 1 to 64 shards and no more slots than shards",
         )
         require(type(group_by_support) is bool, "expected group_by_support to be a boolean")
+        require(
+            max_shards is None or (
+                group_by_support and type(max_shards) is int and count <= max_shards <= 64
+            ),
+            "use max_shards with group_by_support and choose a limit from the starting count to 64",
+        )
         self.grid = grid
         self.count = count
         self._lock = Lock()
@@ -270,8 +295,8 @@ class Schedule:
 
         self._timed_split = False
         if group_by_support:
-            grouped, parts, self._timed_split = grouped_inventory(
-                grid, work, count, self.workers, base, estimates, parts
+            grouped, parts, self._timed_split, self.count = grouped_inventory(
+                grid, work, count, self.workers, base, estimates, parts, max_shards or count
             )
             if grouped is not work:
                 self._inventory = encode(grouped)
