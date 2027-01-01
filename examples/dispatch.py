@@ -424,14 +424,25 @@ class Schedule:
                     return preview
         return assigned
 
-    def _assignments(self, now, active, candidates, available):
-        slots = sorted(available)
-        alternatives = active if self._timed_split else slots
-        # An overdue worker may be the only one that can run a shard. Wait
-        # for its reply without holding up work that other slots can take.
-        ready = [k for k in self.pending if not self.eligible[k].isdisjoint(available)]
-        if not ready:
-            return []
+    def _placements(self, now, slots, available, ready):
+        # The last shard goes to the earliest finish, then the lowest slot.
+        if len(ready) == 1:
+            eligible = self.eligible[ready[0]].intersection(available)
+            winner = min(eligible, key=lambda i: (available[i] + self.duration(i, ready[0]), i))
+            return [(winner, ready)]
+
+        # When every shard has one possible destination, only the order
+        # within each slot remains to be decided.
+        forced = {}
+        for k in ready:
+            eligible = self.eligible[k].intersection(available)
+            if len(eligible) > 1:
+                break
+            slot, = eligible
+            forced.setdefault(slot, []).append(k)
+        else:
+            return sorted(forced.items())
+
         request = {
             "revision": self.revision,
             "workers": [{"ready_ms": available[i] - now, "time_percent": 100} for i in slots],
@@ -444,9 +455,18 @@ class Schedule:
             ],
         }
         plan = grid_json(self.grid, ["matrix", str(len(slots))], request)["include"]
+        return [(slots[p["shard"] - 1], map(int, p["cases"])) for p in plan]
+
+    def _assignments(self, now, active, candidates, available):
+        slots = sorted(available)
+        alternatives = active if self._timed_split else slots
+        # An overdue worker may be the only one that can run a shard. Wait
+        # for its reply without holding up work that other slots can take.
+        ready = [k for k in self.pending if not self.eligible[k].isdisjoint(available)]
+        if not ready:
+            return []
         assignments = []
-        for group in plan:
-            slot = slots[group["shard"] - 1]
+        for slot, group in self._placements(now, slots, available, ready):
             if slot not in candidates:
                 continue
 
@@ -461,7 +481,7 @@ class Schedule:
                 return exclusive, min(others, default=own) - own, own, -k
 
             # Offer one shard per free worker. Leave the rest available.
-            k = max(map(int, group["cases"]), key=priority)
+            k = max(group, key=priority)
             assignments.append((slot, k))
         return assignments
 
