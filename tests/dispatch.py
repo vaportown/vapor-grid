@@ -3,15 +3,17 @@
 import json
 import os
 from pathlib import Path
+from queue import Queue
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "examples"))
-from dispatch import Schedule, Unavailable, Worker, dispatch
+from dispatch import Schedule, Unavailable, Worker, dispatch, grid_json
 
 GRID = str(Path(sys.argv.pop(1)).resolve())
 SCRIPT = ROOT / "examples" / "dispatch.py"
@@ -23,6 +25,13 @@ def inventory():
         "context": "fixture",
         "cases": [{"id": f"case-{i}", "ms": 100} for i in range(16)],
     }
+
+
+def assign(plan, now):
+    proposed = plan.propose(now)
+    for slot, k in proposed:
+        plan.start(slot, k, now)
+    return proposed
 
 
 class Dispatch(unittest.TestCase):
@@ -74,15 +83,15 @@ class Dispatch(unittest.TestCase):
         plan = Schedule(GRID, self.work, 8, [Worker(None), Worker(None, case_ms=costs)])
         plan.arriving.clear()
         plan.idle.update([0, 1])
-        assigned = dict(plan.assign(0))
+        assigned = dict(assign(plan, 0))
         self.assertEqual(assigned[1], 2)
         plan.finish(1, self.report(2), 3)
         self.assertNotIn(assigned[0], plan.pending)
         self.assertNotIn(2, plan.pending)
-        self.assertEqual(plan.assign(4), [])
+        self.assertEqual(assign(plan, 4), [])
         self.assertIn(0, plan.running)
         self.assertEqual(plan.next_change(4), 200)
-        self.assertEqual(plan.assign(200)[0][0], 1)
+        self.assertEqual(assign(plan, 200)[0][0], 1)
         self.assertIn(0, plan.running)
 
     def test_a_late_connection_cannot_block_a_ready_slot(self):
@@ -90,8 +99,8 @@ class Dispatch(unittest.TestCase):
         plan = Schedule(GRID, self.work, 8, [Worker(None), Worker(None, ready_ms=10, case_ms=costs)])
         plan.arriving.remove(0)
         plan.idle.add(0)
-        self.assertEqual(plan.assign(0), [])
-        self.assertTrue(plan.assign(50))
+        self.assertEqual(assign(plan, 0), [])
+        self.assertTrue(assign(plan, 50))
         self.assertIn(1, plan.arriving)
         self.assertIsNone(plan.next_change(50))
 
@@ -175,6 +184,110 @@ class Dispatch(unittest.TestCase):
                 with self.assertRaises(error):
                     dispatch(GRID, self.work, 8, [Worker(lambda serve: serve(lose))])
                 self.assertEqual(len(seen), 1)
+
+    def test_stop_before_handing_out_a_plan_that_raced_a_failure(self):
+        for error in (EOFError, ValueError):
+            with self.subTest(error=error):
+                running = threading.Event()
+                planning = threading.Event()
+                reported = threading.Event()
+                started = []
+
+                class Traced(Queue):
+                    def put(self, value):
+                        super().put(value)
+                        if isinstance(value, tuple) and value[0] in ("finish", "error"):
+                            reported.set()
+
+                def plan(grid, args, obj):
+                    if "workers" in obj and running.is_set():
+                        planning.set()
+                        self.assertTrue(reported.wait(10))
+                    return grid_json(grid, args, obj)
+
+                def fail(k):
+                    started.append(k)
+                    running.set()
+                    self.assertTrue(planning.wait(10))
+                    if error is EOFError:
+                        raise EOFError()
+                    return dict(self.report(k), plan="unrelated")
+
+                def join(serve):
+                    self.assertTrue(running.wait(10))
+                    serve(started.append)
+
+                workers = [Worker(lambda serve: serve(fail)), Worker(join)]
+                with patch("dispatch.grid_json", plan), patch("dispatch.Queue", Traced):
+                    with self.assertRaises(error):
+                        dispatch(GRID, self.work, 8, workers)
+                self.assertEqual(len(started), 1)
+
+    def test_an_assignment_waiting_in_an_inbox_stops_on_failure(self):
+        waiting = threading.Event()
+        failed = threading.Event()
+        lock = threading.Lock()
+        assigned = []
+        started = []
+
+        class Delayed(Queue):
+            def get(self, *args, **kwargs):
+                value = super().get(*args, **kwargs)
+                if isinstance(value, dict):
+                    with lock:
+                        assigned.append(value["shard"])
+                        second = len(assigned) == 2
+                    if second:
+                        waiting.set()
+                        if not failed.wait(10):
+                            raise AssertionError("no failure reported")
+                return value
+
+            def put(self, value):
+                super().put(value)
+                if isinstance(value, tuple) and value[0] == "error":
+                    failed.set()
+
+        def fail(k):
+            started.append(k)
+            self.assertTrue(waiting.wait(10))
+            raise EOFError()
+
+        with patch("dispatch.Queue", Delayed), self.assertRaises(EOFError):
+            dispatch(GRID, self.work, 8, [Worker(lambda serve: serve(fail))] * 2)
+        self.assertEqual(len(assigned), 2)
+        self.assertEqual(started, assigned[:1])
+
+    def test_speed_samples_exclude_planning_and_admission(self):
+        ms = 0
+        samples = []
+        finish = Schedule.finish
+
+        def timed(slot_plan, slot, receipt, took):
+            samples.append(took)
+            finish(slot_plan, slot, receipt, took)
+
+        def execute(k):
+            nonlocal ms
+            ms += 83
+            return self.report(k)
+
+        def available():
+            nonlocal ms
+            ms += 400
+            return True
+
+        def slow_plan(*args):
+            nonlocal ms
+            ms += 500
+            return grid_json(*args)
+
+        worker = Worker(lambda serve: serve(execute), available=available)
+        with patch("dispatch.time") as clock, patch.object(Schedule, "finish", timed):
+            clock.monotonic_ns.side_effect = lambda: ms * 1_000_000
+            with patch("dispatch.grid_json", slow_plan):
+                dispatch(GRID, self.work, 8, [worker])
+        self.assertEqual(samples, [83] * 8)
 
     def test_cleanup_must_succeed(self):
         def fail_on_close(serve):

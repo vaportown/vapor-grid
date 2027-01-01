@@ -13,6 +13,7 @@ import math
 from queue import Empty, Queue
 import subprocess
 import sys
+from threading import Event
 import time
 
 DAY_MS = 86_400_000
@@ -116,7 +117,7 @@ class Schedule:
             return min((t for _, t in self.expected(now)), default=None)
         return None
 
-    def assign(self, now):
+    def propose(self, now):
         if not self.pending or not self.idle:
             return []
         # The second matrix places whole shard numbers. Its estimates can
@@ -144,16 +145,18 @@ class Schedule:
                 other = min((self.duration(i, k) for i in slots if i != slot), default=own)
                 return other - own, own, -k
 
-            # Commit one shard per free worker. Leave the rest available.
+            # Offer one shard per free worker. Leave the rest available.
             k = max(map(int, group["cases"]), key=priority)
-            self.idle.remove(slot)
-            self.running[slot] = self.pending.pop(k), now, self.duration(slot, k)
             assignments.append((slot, k))
         return assignments
 
-    def finish(self, slot, receipt, now):
-        part, start, _ = self.running[slot]
-        k = part["shard"]
+    def start(self, slot, k, now):
+        self.idle.remove(slot)
+        self.running[slot] = k, now, self.duration(slot, k)
+        return self.pending.pop(k)
+
+    @staticmethod
+    def validate(part, receipt):
         require(
             type(receipt) is dict
             and receipt.keys() == {"revision", "plan", "shard", "cases"}
@@ -169,7 +172,10 @@ class Schedule:
             and sorted(c["id"] for c in receipt["cases"]) == sorted(part["cases"]),
             "unexpected Grid receipt",
         )
-        elapsed = now - start - self.workers[slot].overhead_ms
+
+    def finish(self, slot, receipt, took):
+        k, _, _ = self.running[slot]
+        elapsed = took - self.workers[slot].overhead_ms
         self.ratios[slot].append(min(4, max(0.4, elapsed / self.costs[slot][k])))
         self.receipts[k] = receipt
         del self.running[slot]
@@ -182,6 +188,7 @@ def dispatch(grid, work, count, workers):
     started = time.monotonic_ns()
     inboxes = [Queue() for _ in workers]
     updates = Queue()
+    cancelled = Event()
 
     def elapsed():
         return (time.monotonic_ns() - started) // 1_000_000
@@ -190,19 +197,32 @@ def dispatch(grid, work, count, workers):
         connected = False
         stopped = False
 
+        def consume(execute):
+            while (part := inboxes[i].get()) is not None:
+                if cancelled.is_set():
+                    break
+                start = elapsed()
+                receipt = execute(part["shard"])
+                took = elapsed() - start
+                Schedule.validate(part, receipt)
+                check = workers[i].available
+                keep = True if check is None else check()
+                require(type(keep) is bool, "expected worker availability as a boolean")
+                updates.put(("finish" if keep else "retire", i, (receipt, took)))
+                if not keep:
+                    break
+
         def serve(execute):
             nonlocal connected, stopped
             require(not connected, "a worker called serve twice")
             connected = True
             updates.put(("ready", i, None))
-            while (k := inboxes[i].get()) is not None:
-                result = execute(k)
-                check = workers[i].available
-                keep = True if check is None else check()
-                require(type(keep) is bool, "expected worker availability as a boolean")
-                updates.put(("finish" if keep else "retire", i, result))
-                if not keep:
-                    break
+            try:
+                consume(execute)
+            except BaseException:
+                # A transport may take time to close before connect returns.
+                cancelled.set()
+                raise
             stopped = True
 
         try:
@@ -212,6 +232,7 @@ def dispatch(grid, work, count, workers):
             if isinstance(error, Unavailable) and not connected:
                 updates.put(("declined", i, None))
                 return
+            cancelled.set()
             updates.put(("error", i, error))
             raise
 
@@ -222,22 +243,28 @@ def dispatch(grid, work, count, workers):
                 tasks.append(executor.submit(worker, i))
             while schedule.pending or schedule.running or schedule.arriving:
                 now = elapsed()
-                for slot, shard in schedule.assign(now):
-                    inboxes[slot].put(shard)
-                require(schedule.running or schedule.arriving, "no available workers")
-                deadline = schedule.next_change(now)
-                timeout = None if deadline is None else max(0, deadline - elapsed()) / 1000
+                proposed = schedule.propose(now)
+                # A worker may have finished or failed while Grid was planning.
+                # Discard a stale proposal before committing any assignments.
                 try:
-                    event = updates.get(timeout=timeout)
+                    event = updates.get_nowait()
                 except Empty:
-                    continue
-                # Notice a reported failure before handing out another shard.
+                    if not cancelled.is_set():
+                        for slot, shard in proposed:
+                            inboxes[slot].put(schedule.start(slot, shard, elapsed()))
+                        require(schedule.running or schedule.arriving, "no available workers")
+                    deadline = schedule.next_change(now)
+                    timeout = None if deadline is None else max(0, deadline - elapsed()) / 1000
+                    try:
+                        event = updates.get(timeout=timeout)
+                    except Empty:
+                        continue
                 while True:
                     kind, slot, result = event
                     if kind == "error":
                         raise result
                     if kind in ("finish", "retire"):
-                        schedule.finish(slot, result, elapsed())
+                        schedule.finish(slot, *result)
                         if kind == "retire":
                             schedule.idle.remove(slot)
                     else:
@@ -249,6 +276,7 @@ def dispatch(grid, work, count, workers):
                     except Empty:
                         break
         finally:
+            cancelled.set()
             for inbox in inboxes:
                 inbox.put(None)
     for task in tasks:
