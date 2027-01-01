@@ -295,6 +295,40 @@ class Batch(unittest.TestCase):
         self.assertEqual(waiting["flex"]["target"], "local")
         self.assertEqual(max(s["finish_ms"] for s in waiting.values()), 1500)
 
+    def test_wait_for_this_batch_to_free_memory_before_a_slower_handoff(self):
+        # A pinned check is running when a dependency finishes. Its slot is
+        # cheaper to wait for than sending the next check to a slow peer.
+        def until(marker):
+            return ("end=time.monotonic()+10;"
+                    f"""exec("while not (root/'{marker}').exists() and time.monotonic()<end: time.sleep(.01)");"""
+                    f"assert (root/'{marker}').exists()")
+
+        self.check("hold", "(root/'ready').touch();" + until("go"), mem=0.6)
+        self.check("prepare", until("ready"))
+        self.check("release", "(root/'go').touch()")
+        self.check("flex", mem=0.6)
+        self.batch(
+            [
+                dict(check="hold", on={"local": 3000}),
+                dict(check="prepare", on={"local": 100}),
+                dict(check="release", needs=["prepare"], on={"local": 100}),
+                dict(check="flex", needs=["prepare"], on={"local": 100, "builder": 60000}),
+            ],
+            slots={"local": 2},
+        )
+        # The invalid path makes any attempted handoff fail before a connection.
+        limits = dict(VAPOR_GRID_POOL_GB="1", VAPOR_GRID_SSH_CONFIG="invalid", VAPOR_GRID_MAX_WAIT="15")
+        preview = json.loads(self.cli("plan", "sample", **limits)[0])
+        self.assertEqual({s["target"] for s in preview["steps"]}, {"local"})
+        self.assertTrue(preview["complete"])
+        try:
+            self.cli("batch", "sample", **limits)
+        finally:
+            (self.home / "go").touch()
+        events = json.loads(self.cli("history", "sample")[0])
+        self.assertEqual([(r["check"], r["target"]) for r in events if r["check"] == "flex"],
+                         [("flex", "local")])
+
     def test_one_available_reservation_and_another_destination(self):
         self.check("one", mem=0.6)
         self.check("two", mem=0.6)

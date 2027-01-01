@@ -6,7 +6,7 @@ use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
 pub const LOCAL: &str = "local";
 pub const MAX_JOBS: usize = 256;
-const DAY: u64 = 86_400_000;
+pub const DAY_MS: u64 = 86_400_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,23 +52,25 @@ impl Step {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Snapshot {
     pub done: Set<String>,
     pub running: Map<String, (String, u64)>,
     pub blocked: Set<(String, String)>,
     pub lanes: Map<String, String>,
     pub estimates: Map<(String, String), u64>,
+    pub workflow_ms: Option<u64>,
     pub local: LocalCapacity,
 }
 
 /// Resources available after other processes' reservations. Unlike a fixed
 /// slot count, two small jobs may fit where a small and a large job cannot.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct LocalCapacity {
     pub gb: f64,
     pub slots: u64,
     pub requests: Map<String, f64>,
+    pub active: Vec<(u64, f64)>,
 }
 
 impl LocalCapacity {
@@ -82,6 +84,13 @@ impl LocalCapacity {
             let mut gb = self.requests[id];
             let mut count = 1;
             let mut next = u64::MAX;
+            for &(end, mem) in &self.active {
+                if end > at {
+                    gb += mem;
+                    count += 1;
+                    next = next.min(end);
+                }
+            }
             for step in prior {
                 if step.target == LOCAL && step.finish_ms > at {
                     gb += self.requests[&step.check];
@@ -213,7 +222,7 @@ impl Batch {
             ensure!(!j.on.is_empty(), "choose a destination for {}", j.check);
             for (name, ms) in &j.on {
                 ensure!(
-                    config::name(name, 253) && (1..=DAY).contains(ms),
+                    config::name(name, 253) && (1..=DAY_MS).contains(ms),
                     "invalid host or duration"
                 );
                 hosts.insert(name);
@@ -291,7 +300,7 @@ impl Batch {
                         .get(&key)
                         .copied()
                         .unwrap_or(initial)
-                        .clamp(1, DAY);
+                        .clamp(1, DAY_MS);
                     times.push((host.as_str(), ms));
                 }
             }
@@ -473,6 +482,31 @@ mod tests {
         assert_eq!(p.len(), 3);
         assert_eq!(p[0].check, "test");
         assert_eq!(p[0].start_ms, 0);
+    }
+
+    #[test]
+    fn waiting_for_known_releases_competes_with_a_faster_start_elsewhere() {
+        let b: Batch = serde_json::from_value(serde_json::json!({"jobs":[
+            {"check":"flex","on":{"local":10,"west":65}}
+        ]}))
+        .unwrap();
+        let mut state = Snapshot::default();
+        state.local.requests.insert("flex".into(), 1.);
+        state.local.gb = 2.;
+        state.local.slots = 3;
+        state.local.active = vec![(95, 0.75), (20, 0.5)];
+        let plan = |s: &Snapshot| {
+            let choice = b.plan(s).unwrap().pop().unwrap();
+            (choice.target, choice.finish_ms)
+        };
+        assert_eq!(plan(&state), ("local".into(), 30));
+        state.local.slots = 1;
+        assert_eq!(plan(&state), ("west".into(), 65));
+        state.local.slots = 3;
+        state.local.gb = 1.5;
+        assert_eq!(plan(&state), ("west".into(), 65));
+        state.local.active.clear();
+        assert_eq!(plan(&state), ("local".into(), 10));
     }
 
     #[test]
