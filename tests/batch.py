@@ -366,6 +366,37 @@ class Batch(unittest.TestCase):
             workers = [dict(work["workers"][0], **change), *work["workers"][1:]]
             self.cli("matrix", "3", data=json.dumps(dict(work, workers=workers)), code=2)
 
+    def test_case_costs_exclude_unsupported_workers_before_launch(self):
+        work = dict(
+            revision=self.git("rev-parse", "HEAD").decode(),
+            workers=[dict(ready_ms=0, time_percent=100), dict(ready_ms=5, time_percent=50),
+                     dict(ready_ms=50, time_percent=125)],
+            cases=[dict(id="desktop", ms=[8, None, None]), dict(id="linux", ms=[None, 9, None]),
+                   dict(id="codec", ms=[300, 1, 150]), dict(id="lint", ms=6)],
+        )
+        data = json.dumps(work)
+        plan = json.loads(self.cli("matrix", "3", data=data)[0])["include"]
+        # Absolute times already include the worker's speed. Only lint uses the percentage.
+        self.assertEqual([(p["shard"], p["estimated_ms"], sorted(p["cases"])) for p in plan],
+                         [(1, 14, ["desktop", "lint"]), (2, 15, ["codec", "linux"])])
+        driver = "import sys;[print('grid-case ok', name) for name in sys.argv[1:]]"
+        receipts = [json.loads(self.cli("shard", "3", str(i), "--", sys.executable, "-ISB", "-c", driver,
+                                        data=data)[0]) for i in (1, 2)]
+        self.assertIn("All 4 cases passed once.", self.cli("verify", "3",
+                      data=json.dumps(dict(work=work, receipts=receipts)))[0])
+        work["cases"][2]["ms"][2] = None
+        self.cli("verify", "3", data=json.dumps(dict(work=work, receipts=receipts)), code=2)
+
+        self.cli("matrix", "3", data=json.dumps(dict(work, workers=None)), code=2)
+        for invalid in ([], [1, 2], [1, 2, 3, 4], [None] * 3, [1, 0, 2], [1, -1, None],
+                        [1, 1.5, 2], [True, 1, 2], [1, 86400001, 2], [1, "host", 2]):
+            work["cases"][0]["ms"] = invalid
+            bad = json.dumps(work)
+            self.cli("matrix", "3", data=bad, code=2)
+            self.cli("shard", "3", "1", "--", sys.executable, "-ISB", "-c",
+                     f"open({str(self.marker)!r}, 'w').close()", data=bad, code=2)
+            self.assertFalse(self.marker.exists())
+
     def test_ready_work_precedes_a_later_reservation_in_the_preview(self):
         for check in ("hold", "pinned", "flex"):
             self.check(check)

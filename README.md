@@ -139,7 +139,7 @@ work=$(python3 -ISB tests/topology.py inventory)
 printf '%s\n' "$work" | "$grid" matrix 2
 ```
 
-The input has a full Git `revision`, an optional `context` such as `linux-123-1` for the platform, run, and attempt, and a `cases` array of objects such as `{"id":"graph-0","ms":40}`. Use unique case names and positive durations. `matrix` returns a GitHub Actions `include` list with up to 256 shards. It sorts long cases first and searches for a shorter split for inventories with up to ten cases.
+The input has a full Git `revision`, an optional `context` such as `linux-123-1` for the platform, run, and attempt, and a `cases` array of objects such as `{"id":"graph-0","ms":40}`. Use unique case names and positive durations. `matrix` returns a GitHub Actions `include` list with up to 256 shards. Grid places cases with the fewest eligible workers first, then longer cases. It searches for a shorter split for inventories with up to ten cases.
 
 If workers start at different times or run at different speeds, add a `workers` array to the inventory. With Grid 2027.1.1 or later, this input gives the second worker a six-second startup delay. It takes half the reference time for each case.
 
@@ -151,7 +151,20 @@ printf '%s\n' '{
 }' | vapor-grid matrix 2
 ```
 
-The first worker takes `parser` and the second takes `renderer`. Both finish at an estimated 10 seconds. With a 20-second startup delay the first worker takes both cases. Include one entry per requested position. `ready_ms` ranges from 0 to 86,400,000. `time_percent` ranges from 1 to 10,000 and applies to each case, rounded up to a whole millisecond. For two specified workers, Grid compares alternative splits of up to 64 cases. It keeps the initial split if it reaches the search limit.
+The first worker takes `parser` and the second takes `renderer`. Both finish at an estimated 10 seconds. With a 20-second startup delay the first worker takes both cases. Include one entry per requested position. `ready_ms` ranges from 0 to 86,400,000. `time_percent` ranges from 1 to 10,000 and scales a single duration, rounded up to a whole millisecond. For two specified workers, Grid compares alternative splits of up to 64 cases. It keeps the initial split if it reaches the search limit.
+
+If some tests need a specific platform, use Grid 2027.1.1+2 or later on every runner. Give `ms` one entry per worker, in the order listed in `workers`. A number is the duration on that worker in milliseconds, including its speed. Use `null` to rule out a position. Every case needs at least one eligible worker.
+
+```sh
+printf '%s\n' '{
+  "revision":"1111111111111111111111111111111111111111",
+  "workers":[{"ready_ms":0,"time_percent":100},{"ready_ms":5000,"time_percent":50}],
+  "cases":[{"id":"desktop","ms":[8000,null]},{"id":"linux","ms":[null,9000]},
+           {"id":"codec","ms":[300000,1000]},{"id":"lint","ms":6000}]
+}' | vapor-grid matrix 2
+```
+
+Assign position 1 to a desktop runner and position 2 to Linux in your workflow. The desktop runner takes `desktop` and `lint` for an estimated 14 seconds. Linux takes `linux` and `codec` for 15 seconds including startup. Only the single number for `lint` uses `time_percent`. Changing `linux` to `[null,null]` makes Grid reject the inventory before starting any test.
 
 Run only the positions listed in `include`, using each entry’s original `shard` number. Positions start at 1. A late worker can get no cases, leaving a gap in the numbers. Keep the original inventory, worker order, and requested count for `shard` and `verify`. Assign each position to a trusted runner in the workflow.
 
