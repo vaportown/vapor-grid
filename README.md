@@ -209,7 +209,7 @@ plan = Schedule(grid, work, 8, workers, group_by_support=True)
 report = plan.run()
 ```
 
-This example uses one local slot per timing dictionary and a shared test command in `driver`. Supply an inventory without `workers`. Give each adapter the same `plan.work` for `shard`. The schedule verifies the receipts against that inventory. Its per-shard timing rows count toward the 2 MiB limit. Try fewer shards if they exceed it.
+This example uses one local slot per timing dictionary and a shared test command in `driver`. Supply an inventory without `workers`. Give each adapter the same `plan.work` for `shard`. The schedule verifies the receipts against that inventory. Each inventory Grid builds must fit within 2 MiB, including the timing rows. Reduce the number of shards, workers, or cases if a matrix exceeds the limit.
 
 If there are more groups than shards, Grid combines cases that share an eligible worker. Shard membership stays fixed during the run. If the last eligible worker for a pending shard leaves, the run fails. Use the fixed matrix above when a workflow assigns positions by platform.
 

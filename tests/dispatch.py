@@ -399,6 +399,30 @@ class Dispatch(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no available"):
             dispatch(GRID, self.work, 8, [Worker(decline)])
 
+    def test_caller_changes_during_the_first_matrix_do_not_change_the_plan(self):
+        check_output = subprocess.check_output
+        for change in ("inventory", "durations"):
+            with self.subTest(change=change):
+                work = inventory()
+                times = {c["id"]: 50 for c in work["cases"]}
+                row = None if change == "inventory" else times
+                worker = Worker(lambda serve: serve(self.report), case_ms=row)
+
+                def modify_caller(cmd, *, input):
+                    # Interrupt after the first request has its own bytes.
+                    self.assertEqual(json.loads(input), inventory())
+                    if change == "inventory":
+                        work["cases"].append({"id": "different", "ms": 50})
+                    else:
+                        times["case-0"] = None
+                    return check_output(cmd, input=input)
+
+                with patch("dispatch.subprocess.check_output", modify_caller):
+                    plan = Schedule(GRID, work, 8, [worker], group_by_support=True)
+                self.assertEqual(plan.work, inventory())
+                self.assertEqual(plan.pending, self.parts)
+                self.assertEqual(plan.run()["work"], inventory())
+
     def test_inventory_is_fixed_and_only_one_run_can_start(self):
         attempted = []
 

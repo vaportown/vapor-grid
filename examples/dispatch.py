@@ -7,7 +7,7 @@ one Worker per slot. A worker owns its checkout, driver, and admission checks.
 
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import math
 from queue import Empty, Queue
@@ -15,6 +15,7 @@ import subprocess
 import sys
 from threading import Event, Lock
 import time
+from types import MappingProxyType
 
 DAY_MS = 86_400_000
 Execute = Callable[[int], dict]
@@ -44,6 +45,12 @@ class Worker:
     overhead_ms: int = 0
     case_ms: Mapping[str, int | None] | None = None
     available: Callable[[], bool] | None = None
+
+    def snapshot(self):
+        if self.case_ms is None:
+            return self
+        require(isinstance(self.case_ms, Mapping), "provide case durations as a mapping")
+        return replace(self, case_ms=MappingProxyType(dict(self.case_ms)))
 
 
 def unique_fields(pairs):
@@ -109,18 +116,22 @@ class Schedule:
     """One thread owns pending shards, assignments, and receipts."""
 
     def __init__(self, grid, work, count, workers, *, group_by_support=False):
+        workers = tuple(workers)
         require(
             type(count) is int and 1 <= len(workers) <= count <= 64,
             "choose 1 to 64 shards and no more slots than shards",
         )
-        require("workers" not in work, "use an inventory without fixed worker positions")
         require(type(group_by_support) is bool, "expected group_by_support to be a boolean")
         self.grid = grid
         self.count = count
-        self.workers = tuple(workers)
         self._lock = Lock()
         self._used = False
-        # Validate the original inventory before deriving a new one.
+        # Detach both inputs before the first call to Grid. A caller can edit
+        # the original dictionaries while the matrix process is running.
+        self._inventory = json.dumps(work, separators=(",", ":"))
+        work = self.work
+        require("workers" not in work, "use an inventory without fixed worker positions")
+        self.workers = tuple(worker.snapshot() for worker in workers)
         parts = grid_json(grid, ["matrix", str(count)], work)["include"]
         base = {case["id"]: case["ms"] for case in work["cases"]}
         estimates = []
@@ -131,7 +142,6 @@ class Schedule:
                     type(ms) is int and 0 <= ms <= DAY_MS
                     for ms in (worker.ready_ms, worker.overhead_ms)
                 )
-                and isinstance(costs, Mapping)
                 and costs.keys() == base.keys()
                 and all(ms is None or (type(ms) is int and 1 <= ms <= DAY_MS)
                         for ms in costs.values()),
@@ -143,8 +153,7 @@ class Schedule:
             grouped = grouped_inventory(grid, work, count, self.workers, base, estimates)
             if grouped is not work:
                 parts = grid_json(grid, ["matrix", str(count)], grouped)["include"]
-                work = grouped
-        self._inventory = json.dumps(work, separators=(",", ":"))
+                self._inventory = json.dumps(grouped, separators=(",", ":"))
         self.revision = work["revision"]
         self.pending = {p["shard"]: p for p in parts}
         self.running = {}
@@ -169,7 +178,7 @@ class Schedule:
     @property
     def work(self):
         """Return a copy of the inventory for shard and verify."""
-        return json.loads(self._inventory)
+        return json.loads(self._inventory, object_pairs_hook=unique_fields)
 
     def run(self):
         """Run this schedule once. Every adapter must use self.work for shard."""
