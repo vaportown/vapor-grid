@@ -178,6 +178,22 @@ printf '%s\n' "$work" | "$grid" shard 2 1 -- python3 -ISB tests/topology.py "$gr
 
 The driver prints `grid-case ok ID` after each passing case and exits successfully only if its tests pass. Grid sends test diagnostics to stderr and writes one JSON receipt on stdout. Keep generated files outside the checkout. Pass the trusted inventory and all receipts as `{"work": ..., "receipts": [...]}` to `vapor-grid verify 2` on stdin. It rejects missing, repeated, skipped, misplaced, or failed cases, a different plan, and a different revision. Receipts check coverage. The workflow remains responsible for the runner, test driver, and artifact provenance.
 
+### Give the next shard to a free worker
+
+When one worker slows down, let the others take shards it hasn’t started. The [dispatch example](examples/dispatch.py) uses two local workers for eight shards of the 24 test cases from `tests/topology.py`. Run it from a clean source checkout with Python 3.11 or later and native Grid 2027.1.1+2 or later.
+
+```sh
+grid="$PWD/target/debug/vapor-grid"
+work=$(python3 -ISB tests/topology.py inventory)
+printf '%s\n' "$work" | "$grid" matrix 8
+printf '%s\n' "$work" | python3 -ISB examples/dispatch.py "$grid" 2 8 -- \
+  python3 -ISB tests/topology.py "$grid" | "$grid" verify 8
+```
+
+Expect `All 24 cases passed once.` Grid keeps the eight shards fixed and assigns one at a time to each worker. As a worker finishes, a second matrix places the remaining shards using the measured times. A worker can decline before joining. Losing a reply after assignment stops the run without repeating that shard.
+
+Use the example when every worker can run every case. To connect other computers, supply a trusted `Worker` adapter for each slot in Python. The adapter prepares the same clean revision, runs `shard` with the given number, and returns its receipt. If the machine gets busy, the worker’s optional `available()` callback can return `False` after a result to release that slot. Keep the fixed worker positions above for platform-specific tests. For short checks, starting extra processes can cost more than the time saved.
+
 ## Join a GitHub Actions run
 
 With the [GitHub CLI](https://cli.github.com/manual/gh_api) on your path, select a push run for the clean checkout and name the jobs to require.
