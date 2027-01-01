@@ -148,7 +148,7 @@ impl Selection {
         let timings = history::estimates(&self.recipe)?;
         let mut state = Snapshot {
             estimates: timings.checks,
-            workflow_ms: timings.workflow_ms,
+            workflows: timings.workflows,
             ..Default::default()
         };
         for j in &self.batch.jobs {
@@ -272,14 +272,18 @@ impl Selection {
         else {
             return Ok(result);
         };
-        let Some(initial) = policy.workflow_ms else {
+        let Some(workflow_ms) = policy
+            .workflow_ms
+            .as_ref()
+            .and_then(|hint| hint.forecast(&state.workflows, age_ms))
+        else {
             return Ok(result);
         };
         let mut covered = state.clone();
         covered.done.extend(policy.checks.keys().cloned());
         let (siblings, _) = self.place(&mut covered, limits, &mut view, None)?;
         result.comparison = Some(Comparison::new(
-            state.workflow_ms.unwrap_or(initial),
+            workflow_ms,
             age_ms,
             limits.wait,
             self.batch.jobs.len(),

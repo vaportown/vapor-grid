@@ -345,6 +345,26 @@ class Actions(unittest.TestCase):
         self.assertEqual(learned["workflow_ms"], 34000)
         self.assertEqual(learned["with_actions_ms"], 40000)
         self.assertTrue(learned["join"])
+
+        # The active run has lasted nine minutes. Four earlier attempts ran
+        # longer. Their upper median leaves 110 seconds of a 150-second batch.
+        lengths = [80000, 120000, 210000, 300000, 470000, 600000, 620000, 650000, 740000]
+        rows = [duration(301 + i, ms) for i, ms in enumerate(lengths)]
+        history.write_text(json.dumps(rows + ignored))
+        self.assertEqual(call(action="plan")["workflow_ms"], 470000)
+        self.assertEqual(call("nearly-finished"), ["manual"])
+        # Repeated records of one long attempt cannot supply a third example.
+        history.write_text(json.dumps(rows[:5] + [rows[6]] * 4 + [rows[8]] + ignored))
+        self.assertEqual(call("nearly-finished"), ["covered", "manual"])
+
+        # A fresh checkout can start with measured durations in any order.
+        history.write_text("[]")
+        policy["workflow_ms"] = lengths[::-1]
+        self.assertEqual(call(action="plan")["workflow_ms"], 470000)
+        self.assertEqual(call("nearly-finished"), ["manual"])
+        history.write_text("[]")
+        self.assertEqual(call("nearly-finished", VAPOR_GRID_MAX_WAIT="20"), ["covered", "manual"])
+        policy["workflow_ms"] = 600000
         history.write_bytes(original)
         self.assertEqual(call("nearly-finished", VAPOR_GRID_MAX_WAIT="1"), ["covered", "manual"])
         self.assertEqual(call("nearly-finished", VAPOR_GRID_LOCAL="1"), ["covered", "manual"])
@@ -354,7 +374,8 @@ class Actions(unittest.TestCase):
         self.assertTrue(call(action="plan")["join"])
         self.assertEqual(call("skipped", code=2), ["manual"])
         self.assertEqual(call("foreign", code=2), [])
-        for value in (0, -1, 86400001, "600000", True):
+        for value in (0, -1, 86400001, "600000", True, [], [1, 2], [1] * 10,
+                      [1, 0, 3], [1, 2, 86400001], [1, 2, None], [1, [], 3], [1, True, 3]):
             policy["workflow_ms"] = value
             with self.subTest(value=value):
                 self.assertEqual(call(code=2), [])
