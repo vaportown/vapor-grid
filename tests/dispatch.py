@@ -51,6 +51,48 @@ class Dispatch(unittest.TestCase):
             "cases": [{"id": name, "status": "passed"} for name in part["cases"]],
         }
 
+    def test_forced_placements_keep_slot_order_and_shard_priority_without_another_matrix(self):
+        costs = [
+            {name: k if k % 2 == slot else None
+             for k, part in self.parts.items() for name in part["cases"]}
+            for slot in range(2)
+        ]
+        plan = Schedule(GRID, self.work, 8, [Worker(None, case_ms=row) for row in costs])
+        plan.arriving.clear()
+        plan.idle.update([0, 1])
+        with patch("dispatch.grid_json", side_effect=AssertionError("unexpected placement matrix")):
+            for k in (8, 6, 4, 2):
+                self.assertEqual(assign(plan, 0), [(0, k), (1, k - 1)])
+                for slot in (0, 1):
+                    shard = k - slot
+                    plan.finish(slot, self.report(shard), 2 * shard)
+        self.assertFalse(plan.pending)
+
+    def test_one_remaining_shard_keeps_the_earliest_finish_and_breaks_ties_by_slot(self):
+        # A free worker takes 240 ms. The other takes 200 ms after preparation.
+        plan = Schedule(GRID, self.work, 8, [Worker(None, ready_ms=40), Worker(None, overhead_ms=40)])
+        plan.arriving.remove(1)
+        plan.idle.add(1)
+        plan.pending = {8: plan.pending[8]}
+        with patch("dispatch.grid_json", side_effect=AssertionError("unexpected placement matrix")):
+            self.assertEqual(plan.propose(0), [])
+            plan.ready_at[0] = 41
+            self.assertEqual(plan.propose(0), [(1, 8)])
+            plan.ready_at[0] = 39
+            self.assertEqual(plan.propose(0), [])
+
+    def test_a_single_shared_shard_among_pinned_work_keeps_the_full_matrix(self):
+        fixed = Worker(None)
+        extra = Worker(None, case_ms={c["id"]: 10 if c["id"] in self.parts[1]["cases"] else None
+                                      for c in self.work["cases"]})
+        plan = Schedule(GRID, self.work, 8, [fixed, extra])
+        plan.arriving.clear()
+        plan.idle.update([0, 1])
+        with patch("dispatch.grid_json", wraps=grid_json) as run:
+            self.assertEqual(plan.propose(0), [(0, 2), (1, 1)])
+        run.assert_called_once()
+        self.assertEqual(len(run.call_args.args[2]["cases"]), 8)
+
     def test_late_worker_takes_more_work_while_a_sibling_is_busy(self):
         busy, released = threading.Event(), threading.Event()
         slow, fast = [], []
@@ -752,11 +794,13 @@ class Dispatch(unittest.TestCase):
                         if isinstance(value, tuple) and value[0] in ("finish", "error"):
                             reported.set()
 
-                def plan(grid, args, obj):
-                    if "workers" in obj and running.is_set():
+                place = Schedule._placements
+
+                def plan(*args):
+                    if running.is_set():
                         planning.set()
                         self.assertTrue(reported.wait(10))
-                    return grid_json(grid, args, obj)
+                    return place(*args)
 
                 def fail(k):
                     started.append(k)
@@ -771,7 +815,7 @@ class Dispatch(unittest.TestCase):
                     serve(started.append)
 
                 workers = [Worker(lambda serve: serve(fail)), Worker(join)]
-                with patch("dispatch.grid_json", plan), patch("dispatch.Queue", Traced):
+                with patch.object(Schedule, "_placements", plan), patch("dispatch.Queue", Traced):
                     with self.assertRaises(error):
                         dispatch(GRID, self.work, 8, workers)
                 self.assertEqual(len(started), 1)
@@ -830,15 +874,17 @@ class Dispatch(unittest.TestCase):
             ms += 400
             return True
 
+        place = Schedule._placements
+
         def slow_plan(*args):
             nonlocal ms
             ms += 500
-            return grid_json(*args)
+            return place(*args)
 
         worker = Worker(lambda serve: serve(execute), available=available)
         with patch("dispatch.time") as clock, patch.object(Schedule, "finish", timed):
             clock.monotonic_ns.side_effect = lambda: ms * 1_000_000
-            with patch("dispatch.grid_json", slow_plan):
+            with patch.object(Schedule, "_placements", slow_plan):
                 dispatch(GRID, self.work, 8, [worker])
         self.assertEqual(samples, [83] * 8)
 
