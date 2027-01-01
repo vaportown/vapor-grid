@@ -93,12 +93,31 @@ jobs:
         with:
           python-version: '3.13'
       - name: Check the native executable
+        id: admission
+        timeout-minutes: ${{ matrix.target == 'x86_64-apple-darwin' && 12 || 15 }}
         run: |
+          # The queue check uses Python and needs no build products.
+          admission=
+          if [[ "$TARGET" == x86_64-apple-darwin ]]; then
+            (
+              python -ISB grid.py status &&
+              python -ISB grid.py run -- /usr/bin/true &&
+              echo "Mac queue admitted a command after $SECONDS s."
+            ) &
+            admission=$!
+            trap 'wait "$admission"' EXIT
+          fi
           rustup target add "$TARGET"
           cargo fmt --check
           cargo clippy --locked --all-targets --target "$TARGET" -- -D warnings
           cargo test --locked --target "$TARGET"
           cargo build --locked --release --target "$TARGET"
+          echo "Native checks and build finished after $SECONDS s."
+          if [[ -n "$admission" ]]; then
+            trap - EXIT
+            wait "$admission"
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Run this Linux runner's share of the topology tests
         if: runner.os == 'Linux'
         id: split
@@ -114,11 +133,20 @@ jobs:
         run: |
           cp "target/$TARGET/release/vapor-grid${{ matrix.suffix }}" "$ASSET"
           "./$ASSET" --version
-          python -ISB tests/native.py "$ASSET"
-          python -ISB tests/batch.py "$ASSET"
-      - name: Check GitHub run selection with a local fixture
-        if: runner.os != 'Windows'
-        run: python -ISB tests/actions.py "$ASSET"
+          # These suites share the executable and use separate checkouts and queues.
+          actions=
+          if [[ "$RUNNER_OS" != Windows ]]; then
+            (python -ISB tests/actions.py "$ASSET" && echo "Actions tests finished after $SECONDS s.") &
+            actions=$!
+          fi
+          failed=0
+          python -ISB tests/native.py "$ASSET" || failed=1
+          python -ISB tests/batch.py "$ASSET" || failed=1
+          echo "Native and batch tests finished after $SECONDS s."
+          if [[ -n "$actions" ]]; then
+            wait "$actions" || failed=1
+          fi
+          exit "$failed"
       - name: Test the Windows installer
         if: runner.os == 'Windows'
         shell: pwsh
@@ -128,14 +156,6 @@ jobs:
         run: |
           python -m pip install asyncssh==2.25.0
           python -IB tests/loopback.py "$ASSET"
-      - name: Check live queue admission on macOS
-        if: matrix.target == 'x86_64-apple-darwin'
-        id: admission
-        timeout-minutes: 12
-        run: |
-          python -ISB grid.py status
-          python -ISB grid.py run -- /usr/bin/true
-          echo "passed=true" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ env.ASSET }}
