@@ -690,6 +690,31 @@ class Dispatch(unittest.TestCase):
         dispatch(GRID, self.work, 8, workers, on_demand=True)
         self.assertCountEqual(taken, self.parts)
 
+    def test_immediate_connection_can_miss_its_deadline_in_the_same_tick(self):
+        work = dict(self.work, cases=[{"id": "only", "ms": 10}])
+        part, = grid_json(GRID, ["matrix", "2"], work)["include"]
+        self.parts = {1: part}
+        opened = threading.Event()
+        taken = []
+
+        def slow(serve):
+            self.assertTrue(opened.wait(3), "the controller never requested the backup")
+            serve(lambda _: self.fail("shard already assigned"))
+
+        def backup(serve):
+            def execute(k):
+                taken.append(k)
+                opened.set()
+                return self.report(k)
+
+            serve(execute)
+
+        workers = [Worker(slow), Worker(backup, case_ms={"only": 200})]
+        # The initial decision and both connection requests share a clock tick.
+        with patch("dispatch.time.monotonic_ns", return_value=0):
+            dispatch(GRID, work, 2, workers, on_demand=True)
+        self.assertEqual(taken, [1])
+
     def test_a_small_overrun_does_not_pay_for_an_unused_connection(self):
         plan = Schedule(GRID, self.work, 8, [
             Worker(None), Worker(None), Worker(None, ready_ms=5_000)

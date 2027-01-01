@@ -446,12 +446,15 @@ def _run(schedule):
                 try:
                     event = updates.get_nowait()
                 except Empty:
+                    immediate = False
                     if not cancelled.is_set():
                         for slot, shard in proposed:
                             if slot in schedule.unopened:
                                 # A proposal can justify a connection. Only
                                 # the ready event makes a shard assignable.
                                 schedule.prepare(slot, elapsed())
+                                if schedule.ready_at[slot] <= now:
+                                    immediate = True
                                 tasks.append(executor.submit(worker, slot))
                             else:
                                 inboxes[slot].put(schedule.start(slot, shard, elapsed()))
@@ -462,7 +465,10 @@ def _run(schedule):
                             if schedule.pending.keys().isdisjoint(schedule.costs[slot]):
                                 schedule.idle.remove(slot)
                                 inboxes[slot].put(None)
-                    deadline = schedule.next_change(now)
+                    # A zero-delay connection can be overdue in the same
+                    # clock tick. Reconsider idle and unopened alternatives
+                    # once. Each slot can trigger this only when it opens.
+                    deadline = now if immediate else schedule.next_change(now)
                     timeout = None if deadline is None else max(0, deadline - elapsed()) / 1000
                     try:
                         event = updates.get(timeout=timeout)
