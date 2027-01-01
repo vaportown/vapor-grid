@@ -253,7 +253,12 @@ impl Selection {
         }
     }
 
-    fn forecast(&self, state: &Snapshot, limits: &queue::Limits, age_ms: u64) -> Result<Forecast> {
+    fn forecast(
+        &self,
+        state: &Snapshot,
+        limits: &queue::Limits,
+        observation: actions::Observation,
+    ) -> Result<Forecast> {
         // Both alternatives, including the displayed steps and refusals, use
         // the same capacity reading. Planning does not reserve resources.
         let root = self.checks[&self.batch.jobs[0].check].path()?;
@@ -275,7 +280,7 @@ impl Selection {
         let Some(workflow_ms) = policy
             .workflow_ms
             .as_ref()
-            .and_then(|hint| hint.forecast(&state.workflows, age_ms))
+            .and_then(|hint| hint.forecast(&state.workflows, observation.age_ms))
         else {
             return Ok(result);
         };
@@ -284,7 +289,7 @@ impl Selection {
         let (siblings, _) = self.place(&mut covered, limits, &mut view, None)?;
         result.comparison = Some(Comparison::new(
             workflow_ms,
-            age_ms,
+            observation,
             limits.wait,
             self.batch.jobs.len(),
             policy.checks.len(),
@@ -500,6 +505,7 @@ struct Forecast {
 struct Comparison {
     workflow_ms: u64,
     age_ms: u64,
+    poll_ms: u64,
     remaining_ms: u64,
     direct_ms: Option<u64>,
     with_actions_ms: Option<u64>,
@@ -509,7 +515,7 @@ struct Comparison {
 impl Comparison {
     fn new(
         workflow_ms: u64,
-        age_ms: u64,
+        observation: actions::Observation,
         wait: Duration,
         count: usize,
         mapped: usize,
@@ -517,7 +523,8 @@ impl Comparison {
         siblings: &[Step],
     ) -> Self {
         let budget = wait.min(actions::MAX_WAIT).as_millis() as u64;
-        let poll = actions::POLL.as_millis() as u64;
+        let age_ms = observation.age_ms;
+        let poll_ms = observation.interval.as_millis() as u64;
         // A run past its estimate has no known finish. Fall back to the full
         // estimate instead of predicting that a stalled run will finish now.
         let estimate = if age_ms < workflow_ms {
@@ -529,7 +536,7 @@ impl Comparison {
         let remaining_ms = if estimate > budget {
             estimate
         } else {
-            (estimate.div_ceil(poll) * poll).min(budget)
+            (estimate.div_ceil(poll_ms) * poll_ms).min(budget)
         };
         let finish = |steps: &[Step]| steps.iter().map(|s| s.finish_ms).max().unwrap_or(0);
         let direct_ms = (direct.len() == count).then(|| finish(direct));
@@ -549,6 +556,7 @@ impl Comparison {
         Self {
             workflow_ms,
             age_ms,
+            poll_ms,
             remaining_ms,
             direct_ms,
             with_actions_ms,
@@ -609,7 +617,14 @@ pub fn run(name: &str, preview: bool) -> Result<i32> {
             steps,
             blocked,
             comparison,
-        } = set.forecast(&state, &limits, 0)?;
+        } = set.forecast(
+            &state,
+            &limits,
+            actions::Observation {
+                age_ms: 0,
+                interval: actions::POLL,
+            },
+        )?;
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
@@ -663,11 +678,11 @@ fn distribute(
         return coordinate(set, state, attempt, limits);
     };
     let root = set.checks[&set.batch.jobs[0].check].path()?;
-    let prefer = |age_ms| {
+    let prefer = |observation| {
         if policy.workflow_ms.is_none() {
             return Ok(true);
         }
-        let Some(cost) = set.forecast(&state, limits, age_ms)?.comparison else {
+        let Some(cost) = set.forecast(&state, limits, observation)?.comparison else {
             return Ok(true);
         };
         eprintln!("vapor-grid: {}", serde_json::to_string(&cost)?);
@@ -981,7 +996,10 @@ fn compare_a_full_batch_with_live_ci() {
     let choose = |elapsed, timeout, direct: &[u64], siblings: &[u64]| {
         Comparison::new(
             240_000,
-            elapsed,
+            actions::Observation {
+                age_ms: elapsed,
+                interval: actions::POLL,
+            },
             Duration::from_secs(timeout),
             2,
             1,
@@ -999,7 +1017,21 @@ fn compare_a_full_batch_with_live_ci() {
     assert!(!choose(250_000, 900, &[25_000, 30_000], &[25_000]).join);
     assert_eq!(choose(235_000, 8, &[10], &[]).remaining_ms, 8000);
     assert_eq!(choose(225_000, 60, &[], &[]).remaining_ms, 20_000);
-    assert!(!Comparison::new(910_000, 0, Duration::from_secs(3600), 1, 1, &[], &[]).join);
+    assert!(
+        !Comparison::new(
+            910_000,
+            actions::Observation {
+                age_ms: 0,
+                interval: actions::POLL
+            },
+            Duration::from_secs(3600),
+            1,
+            1,
+            &[],
+            &[]
+        )
+        .join
+    );
 }
 
 #[test]

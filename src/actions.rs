@@ -1,6 +1,9 @@
 //! Observe one GitHub Actions push attempt without scheduling work.
+mod pacing;
+
 use crate::{config, history, peer, queue};
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use pacing::Allowance;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -163,11 +166,16 @@ impl Github {
     }
 
     fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        self.read(path)?
+        self.read(path, false)?
+            .map(|(body, _)| body)
             .context("cannot read GitHub Actions. Check gh auth status and repository access")
     }
 
-    fn read<T: DeserializeOwned>(&self, path: &str) -> Result<Option<T>> {
+    fn read<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        metered: bool,
+    ) -> Result<Option<(T, Allowance)>> {
         // All URL components come from validated arguments. Ignore links in the
         // response and keep the CLI's authentication and diagnostics private.
         let mut gh = Command::new(&self.0);
@@ -192,15 +200,33 @@ impl Github {
             .env("GH_NO_UPDATE_NOTIFIER", "1")
             .env("GH_NO_EXTENSION_UPDATE_NOTIFIER", "1")
             .env("GH_PAGER", "")
-            .args(["api", "--hostname", "github.com", "--method", "GET", path]);
-        let (status, bytes) = output(&mut gh, 4 * 1024 * 1024)
+            .args(["api", "--hostname", "github.com", "--method", "GET"]);
+        if metered {
+            gh.arg("--include");
+        }
+        gh.arg(path);
+        const BODY: usize = 4 * 1024 * 1024;
+        let limit = if metered {
+            BODY + pacing::HEADER_LIMIT
+        } else {
+            BODY
+        };
+        let (status, bytes) = output(&mut gh, limit as u64)
             .context("cannot read GitHub Actions. Check gh auth status and repository access")?;
         // Only discovery can fall back to the approved checks on gh failure
         // (1) or missing authentication (4). Cancellation and bad data fail.
         match status.code() {
-            Some(0) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|_| anyhow!("invalid GitHub response")),
+            Some(0) => {
+                let (body, allowance) = if metered {
+                    Allowance::response(&bytes)?
+                } else {
+                    (bytes.as_slice(), Allowance::default())
+                };
+                ensure!(body.len() <= BODY, "response exceeds the size limit");
+                let value =
+                    serde_json::from_slice(body).map_err(|_| anyhow!("invalid GitHub response"))?;
+                Ok(Some((value, allowance)))
+            }
             Some(1 | 4) => Ok(None),
             _ => bail!("GitHub CLI interrupted"),
         }
@@ -394,6 +420,11 @@ pub struct Policy {
     pub workflow_ms: Option<WorkflowTime>,
 }
 
+pub struct Observation {
+    pub age_ms: u64,
+    pub interval: Duration,
+}
+
 pub struct Watch {
     pub run: u64,
     pub attempt: u64,
@@ -475,7 +506,7 @@ impl Policy {
         &self,
         root: &Path,
         head: &str,
-        prefer: impl FnOnce(u64) -> Result<bool>,
+        prefer: impl FnOnce(Observation) -> Result<bool>,
     ) -> Result<Option<Watch>> {
         #[derive(Deserialize)]
         struct Candidates {
@@ -490,10 +521,13 @@ impl Policy {
             eprintln!("vapor-grid: gh unavailable. Running the approved checks.");
             return Ok(None);
         };
-        let Some(candidates) = gh.read::<Candidates>(&format!(
-            "repos/{}/actions/workflows/{}/runs?event=push&head_sha={head}&per_page=2",
-            self.repo, self.workflow
-        ))?
+        let Some((candidates, allowance)) = gh.read::<Candidates>(
+            &format!(
+                "repos/{}/actions/workflows/{}/runs?event=push&head_sha={head}&per_page=2",
+                self.repo, self.workflow
+            ),
+            true,
+        )?
         else {
             eprintln!("vapor-grid: Actions unavailable. Running the approved checks.");
             return Ok(None);
@@ -526,7 +560,19 @@ impl Policy {
                 && !run.passed(&request(&args)?, &run.repository, &workflow, head)?,
             "unexpected workflow candidate"
         );
-        if !prefer(run.elapsed_ms(crate::history::millis()).unwrap_or(0))? {
+        // The observer will read the repository, workflow and run before
+        // polling. A preview never reads GitHub and uses the normal interval.
+        let now = history::millis();
+        let Some(interval) = allowance.interval(now / 1000, 3) else {
+            eprintln!(
+                "vapor-grid: too few GitHub reads left to join. Running the approved checks."
+            );
+            return Ok(None);
+        };
+        if !prefer(Observation {
+            age_ms: run.elapsed_ms(now).unwrap_or(0),
+            interval,
+        })? {
             return Ok(None);
         }
         let started = Instant::now();
@@ -589,15 +635,24 @@ pub fn run(args: &[String]) -> Result<i32> {
     // The latest run endpoint exposes any new attempt, including a rerun that
     // starts during pagination. Only the selected attempt supplies jobs.
     let run = format!("{base}/actions/runs/{}", req.run);
-    let passed = || gh.get::<Run>(&run)?.passed(&req, &repo, &workflow, &head);
     let until = Instant::now() + wait;
-    while !passed()? {
+    loop {
+        let (current, allowance) = gh
+            .read::<Run>(&run, true)?
+            .context("cannot read GitHub Actions. Check gh auth status and repository access")?;
+        if current.passed(&req, &repo, &workflow, &head)? {
+            break;
+        }
         let remaining = until.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             eprintln!("vapor-grid: the run is pending. Check its status on GitHub.");
             return Ok(75);
         }
-        thread::sleep(remaining.min(POLL));
+        let Some(interval) = allowance.interval(history::millis() / 1000, 0) else {
+            eprintln!("vapor-grid: too few GitHub reads left to keep polling. The run is pending.");
+            return Ok(75);
+        };
+        thread::sleep(remaining.min(interval));
     }
     let count = verify_jobs(&req, &head, |page| {
         gh.get(&format!(
@@ -606,7 +661,8 @@ pub fn run(args: &[String]) -> Result<i32> {
         ))
     })?;
     ensure!(
-        passed()? && checkout(&root, req.repo)? == head,
+        gh.get::<Run>(&run)?.passed(&req, &repo, &workflow, &head)?
+            && checkout(&root, req.repo)? == head,
         "the run or checkout changed"
     );
     let noun = if count == 1 { "job" } else { "jobs" };
