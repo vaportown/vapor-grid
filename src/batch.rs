@@ -2,6 +2,7 @@
 //! The coordinator never changes directory or runs a shell. Each worker repeats
 //! approval and revision checks before it can commit a placement.
 use crate::{
+    actions,
     config::{self, Checks},
     history::{self, Sample, Subscription},
     peer,
@@ -143,26 +144,52 @@ impl Selection {
         Ok(config::digest(&(&self.identity, binaries)))
     }
 
-    fn snapshot(&self) -> Result<Snapshot> {
+    fn snapshot(&self, wait: Duration) -> Result<Snapshot> {
+        let timings = history::estimates(&self.recipe)?;
         let mut state = Snapshot {
-            estimates: history::estimates(&self.recipe)?,
+            estimates: timings.checks,
+            workflow_ms: timings.workflow_ms,
             ..Default::default()
         };
         for j in &self.batch.jobs {
             let lane = self.checks[&j.check].lane.as_ref().unwrap_or(&j.check);
             state.lanes.insert(j.check.clone(), lane.clone());
+            state.budgets.insert(j.check.clone(), wait);
         }
         Ok(state)
     }
 
     fn schedule(
         &self,
+        attempt: Option<&str>,
         state: &mut Snapshot,
         limits: &queue::Limits,
     ) -> Result<(Vec<Step>, Vec<serde_json::Value>)> {
         let root = self.checks[&self.batch.jobs[0].check].path()?;
         let mut view = queue::View::read(limits, &root)?;
+        self.place(state, limits, &mut view, attempt)
+    }
+
+    fn place(
+        &self,
+        state: &mut Snapshot,
+        limits: &queue::Limits,
+        view: &mut queue::View,
+        attempt: Option<&str>,
+    ) -> Result<(Vec<Step>, Vec<serde_json::Value>)> {
+        view.reset();
+        let active = attempt.map(|id| view.project(id)).unwrap_or_default();
         state.local = view.local_capacity();
+        if attempt.is_some() {
+            for (id, (target, remaining)) in &state.running {
+                if target == LOCAL {
+                    state
+                        .local
+                        .active
+                        .push((Snapshot::release(*remaining), self.checks[id].mem));
+                }
+            }
+        }
         let mut blocked = Vec::new();
         let mut proposals = Map::new();
         for j in &self.batch.jobs {
@@ -188,6 +215,9 @@ impl Selection {
             state.local.requests.insert(j.check.clone(), job.mem);
             proposals.insert(j.check.as_str(), (job, &j.on));
         }
+        // The first wave must fit before any predicted release. Workers
+        // independently enforce the full queue rules under the lock.
+        view.restore(active);
         // A pair can fit separately but fail together. Reserve the proposed
         // first wave in memory, then move any conflicts to another candidate.
         // Each retry removes at least one pair from this decision only.
@@ -223,7 +253,50 @@ impl Selection {
         }
     }
 
-    fn process(&self, step: &Step, wait: Duration, immediate: bool) -> Result<Command> {
+    fn forecast(&self, state: &Snapshot, limits: &queue::Limits, age_ms: u64) -> Result<Forecast> {
+        // Both alternatives, including the displayed steps and refusals, use
+        // the same capacity reading. Planning does not reserve resources.
+        let root = self.checks[&self.batch.jobs[0].check].path()?;
+        let mut view = queue::View::read(limits, &root)?;
+        let (steps, blocked) = self.place(&mut state.clone(), limits, &mut view, None)?;
+        let mut result = Forecast {
+            steps,
+            blocked,
+            comparison: None,
+        };
+        let Some(policy) = self
+            .batch
+            .actions
+            .as_ref()
+            .filter(|_| !self.local_only && !limits.wait.is_zero())
+        else {
+            return Ok(result);
+        };
+        let Some(initial) = policy.workflow_ms else {
+            return Ok(result);
+        };
+        let mut covered = state.clone();
+        covered.done.extend(policy.checks.keys().cloned());
+        let (siblings, _) = self.place(&mut covered, limits, &mut view, None)?;
+        result.comparison = Some(Comparison::new(
+            state.workflow_ms.unwrap_or(initial),
+            age_ms,
+            limits.wait,
+            self.batch.jobs.len(),
+            policy.checks.len(),
+            &result.steps,
+            &siblings,
+        ));
+        Ok(result)
+    }
+
+    fn process(
+        &self,
+        step: &Step,
+        attempt: &str,
+        wait: Duration,
+        immediate: bool,
+    ) -> Result<Command> {
         let mut cmd = Command::new(env::current_exe()?);
         if self.batch.share {
             cmd.env_clear().envs(shared_env());
@@ -239,6 +312,7 @@ impl Selection {
             &step.check,
             &step.target,
             &self.identity,
+            attempt,
             &deadline.to_string(),
         ])
         .stdin(Stdio::null())
@@ -266,7 +340,7 @@ fn enabled() -> Result<()> {
 // Once a worker announces a start, even exit 75 is a result.
 pub fn unit(args: &[String]) -> Result<i32> {
     enabled()?;
-    let [name, id, host, identity, budget] = args else {
+    let [name, id, host, identity, attempt, budget] = args else {
         bail!("invalid unit")
     };
     let until = budget.parse::<u64>()?;
@@ -289,7 +363,9 @@ pub fn unit(args: &[String]) -> Result<i32> {
         "selection changed"
     );
     let check = &set.checks[id];
-    let reservation = Job::named(id, check)?;
+    ensure!(config::name(attempt, 80), "invalid batch attempt");
+    let mut reservation = Job::named(id, check)?;
+    reservation.attempt = Some(attempt.clone());
     env::set_current_dir(check.path()?)?;
     if host == LOCAL {
         if allowed() && queue::admit(&reservation)? == queue::Admission::Granted {
@@ -409,6 +485,75 @@ fn execute(mut cmd: Command, cases: &[String]) -> Result<Outcome> {
     Ok(Outcome::Passed)
 }
 
+struct Forecast {
+    steps: Vec<Step>,
+    blocked: Vec<serde_json::Value>,
+    comparison: Option<Comparison>,
+}
+
+/// Compare time to *all* results, including the unmapped sibling checks.
+/// Missing end times mean the current queue cannot place every check.
+#[derive(serde::Serialize)]
+struct Comparison {
+    workflow_ms: u64,
+    age_ms: u64,
+    remaining_ms: u64,
+    direct_ms: Option<u64>,
+    with_actions_ms: Option<u64>,
+    join: bool,
+}
+
+impl Comparison {
+    fn new(
+        workflow_ms: u64,
+        age_ms: u64,
+        wait: Duration,
+        count: usize,
+        mapped: usize,
+        direct: &[Step],
+        siblings: &[Step],
+    ) -> Self {
+        let budget = wait.min(actions::MAX_WAIT).as_millis() as u64;
+        let poll = actions::POLL.as_millis() as u64;
+        // A run past its estimate has no known finish. Fall back to the full
+        // estimate instead of predicting that a stalled run will finish now.
+        let estimate = if age_ms < workflow_ms {
+            workflow_ms - age_ms
+        } else {
+            workflow_ms
+        };
+        // Account for the next observation, including a final poll at deadline.
+        let remaining_ms = if estimate > budget {
+            estimate
+        } else {
+            (estimate.div_ceil(poll) * poll).min(budget)
+        };
+        let finish = |steps: &[Step]| steps.iter().map(|s| s.finish_ms).max().unwrap_or(0);
+        let direct_ms = (direct.len() == count).then(|| finish(direct));
+        let with_actions_ms =
+            (siblings.len() + mapped == count).then(|| remaining_ms.max(finish(siblings)));
+        let join = remaining_ms <= budget
+            && match (direct_ms, with_actions_ms) {
+                (Some(a), Some(b)) => b <= a,
+                (Some(_), None) => false,
+                (None, Some(_)) => true,
+                (None, None) => {
+                    siblings.len() + mapped > direct.len()
+                        || (siblings.len() + mapped == direct.len()
+                            && remaining_ms.max(finish(siblings)) <= finish(direct))
+                }
+            };
+        Self {
+            workflow_ms,
+            age_ms,
+            remaining_ms,
+            direct_ms,
+            with_actions_ms,
+            join,
+        }
+    }
+}
+
 struct Finished {
     step: Step,
     started: Instant,
@@ -427,14 +572,19 @@ pub fn run(name: &str, preview: bool) -> Result<i32> {
             *slots = (*slots).min(limits.slots(h));
         }
     }
-    let mut state = set.snapshot()?;
+    let state = set.snapshot(limits.wait)?;
     if preview {
-        let (steps, blocked) = set.schedule(&mut state, &limits)?;
+        let Forecast {
+            steps,
+            blocked,
+            comparison,
+        } = set.forecast(&state, &limits, 0)?;
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "batch":name, "revision":set.head,"steps":steps,"blocked":blocked,
                 "complete":steps.len()==set.batch.jobs.len(),
+                "comparison":comparison,
                 "actions":set.batch.actions.as_ref().filter(|_|!set.local_only && !limits.wait.is_zero()),
             }))?
         );
@@ -482,7 +632,17 @@ fn distribute(
         return coordinate(set, state, attempt, limits);
     };
     let root = set.checks[&set.batch.jobs[0].check].path()?;
-    let Some(watch) = policy.active(&root, &set.head)? else {
+    let prefer = |age_ms| {
+        if policy.workflow_ms.is_none() {
+            return Ok(true);
+        }
+        let Some(cost) = set.forecast(&state, limits, age_ms)?.comparison else {
+            return Ok(true);
+        };
+        eprintln!("vapor-grid: {}", serde_json::to_string(&cost)?);
+        Ok(cost.join)
+    };
+    let Some(watch) = policy.active(&root, &set.head, prefer)? else {
         return coordinate(set, state, attempt, limits);
     };
     // Only isolated vertices can be covered by CI. No dependents can see
@@ -493,7 +653,7 @@ fn distribute(
         return Ok(local);
     }
     let ids = [watch.run, watch.attempt];
-    let (code, observed) = watch.finish(&root, &set.head)?;
+    let (code, observed, workflow_ms) = watch.finish(&root, &set.head)?;
     set.confirm()?;
     let outcome = match code {
         0 => "passed",
@@ -515,12 +675,29 @@ fn distribute(
             code,
             recipe: set.recipe.clone(),
             actions: Some(ids),
+            workflow_ms,
         };
         if let Err(error) = sample.record() {
             eprintln!("vapor-grid: could not record timing ({error:#})");
         }
     }
     Ok(code)
+}
+
+// A timeout must leave time for reconsidering a predicted release. Use the
+// original launch instant so planning time cannot postpone an overrun.
+fn next_wake(
+    decision: Instant,
+    now: Instant,
+    running: &Map<String, (Instant, u64)>,
+    delay: Duration,
+) -> Duration {
+    running
+        .values()
+        .map(|(since, ms)| *since + Duration::from_millis(*ms))
+        .filter(|at| *at > decision)
+        .map(|at| at.saturating_duration_since(now))
+        .fold(delay, Duration::min)
 }
 
 fn coordinate(
@@ -542,27 +719,41 @@ fn coordinate(
     let mut retry: Map<(String, String), Instant> = Map::new();
     let mut last_blocked = Vec::new();
     let mut result = 0;
+    let remaining_budget = |ready: &Map<String, Instant>, state: &Snapshot| {
+        ready
+            .iter()
+            .filter(|(id, _)| !state.done.contains(*id) && !state.running.contains_key(*id))
+            .map(|(_, at)| wait.saturating_sub(at.elapsed()))
+            .min()
+    };
     while state.done.len() != jobs.len() {
         let now = Instant::now();
         retry.retain(|_, at| *at > now);
         state.blocked = retry.keys().cloned().collect();
+        // Children keep their full budget until all prerequisites finish.
         for (id, j) in &jobs {
             if !state.done.contains(id)
                 && !in_flight.contains_key(id)
                 && j.needs.iter().all(|dep| state.done.contains(dep))
             {
                 let since = ready.entry(id.clone()).or_insert(now);
-                if now.saturating_duration_since(*since) > wait && result == 0 {
+                let age = now.saturating_duration_since(*since);
+                state.budgets.insert(id.clone(), wait.saturating_sub(age));
+                if age > wait && result == 0 {
                     result = 75;
                     eprintln!("vapor-grid: {id} did not start before the wait limit");
                 }
             }
         }
         for (id, (since, estimate)) in &in_flight {
-            state.running.get_mut(id).unwrap().1 = estimate.saturating_sub(elapsed(*since)).max(1);
+            let age = now.saturating_duration_since(*since).as_millis() as u64;
+            state.running.get_mut(id).unwrap().1 = estimate.saturating_sub(age);
         }
         if result == 0 {
-            let (schedule, blocked) = set.schedule(&mut state, limits)?;
+            // An overdue reservation stays occupied. Other jobs in this
+            // batch can still have useful release estimates.
+            let active = (!state.running.is_empty()).then_some(attempt);
+            let (schedule, blocked) = set.schedule(active, &mut state, limits)?;
             if in_flight.is_empty() && schedule.is_empty() && blocked != last_blocked {
                 if let Some(first) = blocked.first() {
                     eprintln!("vapor-grid: waiting for capacity ({first})");
@@ -573,7 +764,7 @@ fn coordinate(
                 let check = step.check.clone();
                 let duration = step.duration();
                 let budget = wait.saturating_sub(ready[&check].elapsed());
-                let cmd = set.process(&step, budget, wait.is_zero())?;
+                let cmd = set.process(&step, attempt, budget, wait.is_zero())?;
                 let cases = jobs[&check].cases.clone();
                 let started = Instant::now();
                 state
@@ -597,22 +788,18 @@ fn coordinate(
         if in_flight.is_empty() && result != 0 {
             break;
         }
-        let time_left = ready
-            .iter()
-            .filter(|(id, _)| !state.done.contains(*id) && !in_flight.contains_key(*id))
-            .map(|(_, at)| wait.saturating_sub(at.elapsed()))
-            .min()
-            .unwrap_or(Duration::from_secs(1));
+        let time_left = remaining_budget(&ready, &state);
         let delay = retry
             .values()
             .map(|at| at.saturating_duration_since(Instant::now()))
             .min()
             .unwrap_or(Duration::from_secs(1))
             .min(Duration::from_secs(1));
-        let delay = if result == 0 {
-            delay.min(time_left)
-        } else {
-            delay
+        let delay = match time_left {
+            Some(left) if result == 0 => {
+                next_wake(now, Instant::now(), &in_flight, delay.min(left))
+            }
+            _ => delay,
         };
         let Ok(Finished {
             step,
@@ -648,6 +835,7 @@ fn coordinate(
             code,
             recipe: set.recipe.clone(),
             actions: None,
+            workflow_ms: None,
         };
         if let Err(error) = sample.record() {
             eprintln!("vapor-grid: could not record timing ({error:#})");
@@ -691,6 +879,61 @@ fn coordinate(
         );
     }
     Ok(result)
+}
+
+#[test]
+fn reconsider_a_release_before_a_waiter_runs_out_of_time() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let jobs = Map::from([
+        ("early".into(), (start, 550)),
+        ("late".into(), (at(100), 1500)),
+    ]);
+    let wake = |decision, now, budget| {
+        next_wake(at(decision), at(now), &jobs, Duration::from_millis(budget)).as_millis()
+    };
+    assert_eq!(wake(120, 150, 920), 400);
+    assert_eq!(wake(120, 560, 920), 0);
+    assert_eq!(wake(550, 560, 350), 350);
+    assert_eq!(wake(1000, 1010, 940), 590);
+    assert_eq!(wake(1600, 1700, 240), 240);
+}
+
+#[test]
+fn compare_a_full_batch_with_live_ci() {
+    let steps = |times: &[u64]| {
+        times
+            .iter()
+            .map(|end| Step {
+                check: "test".into(),
+                target: "local".into(),
+                start_ms: 0,
+                finish_ms: *end,
+            })
+            .collect::<Vec<_>>()
+    };
+    let choose = |elapsed, timeout, direct: &[u64], siblings: &[u64]| {
+        Comparison::new(
+            240_000,
+            elapsed,
+            Duration::from_secs(timeout),
+            2,
+            1,
+            &steps(direct),
+            &steps(siblings),
+        )
+    };
+    assert!(!choose(0, 900, &[1980, 4000], &[1980]).join);
+    assert!(choose(220_000, 900, &[20_000, 18_000], &[18_000]).join);
+    assert!(choose(0, 900, &[1_000, 350_000], &[350_000]).join);
+    assert!(!choose(0, 900, &[100_000, 250_000], &[300_000]).join);
+    assert!(choose(0, 900, &[10], &[10]).join);
+    assert!(!choose(0, 150, &[10], &[10]).join);
+    assert!(!choose(0, 900, &[500_000, 550_000], &[]).join);
+    assert!(!choose(250_000, 900, &[25_000, 30_000], &[25_000]).join);
+    assert_eq!(choose(235_000, 8, &[10], &[]).remaining_ms, 8000);
+    assert_eq!(choose(225_000, 60, &[], &[]).remaining_ms, 20_000);
+    assert!(!Comparison::new(910_000, 0, Duration::from_secs(3600), 1, 1, &[], &[]).join);
 }
 
 #[test]

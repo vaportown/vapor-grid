@@ -271,6 +271,76 @@ class Batch(unittest.TestCase):
         matrix(2, dict(work, cases=work["cases"] * 2), 2)
         self.assertEqual(len(json.loads(matrix(9))["include"]), 5)
 
+    def test_heterogeneous_shards_keep_their_index_and_exclude_idle_workers(self):
+        work = dict(
+            revision=self.git("rev-parse", "HEAD").decode(),
+            cases=[dict(id=k, ms=n) for k, n in [("a", 12000), ("b", 6000), ("c", 6000)]],
+            workers=[
+                dict(ready_ms=0, time_percent=100),
+                dict(ready_ms=60000, time_percent=100),
+                dict(ready_ms=0, time_percent=50),
+            ],
+        )
+        data = json.dumps(work)
+        plan = json.loads(self.cli("matrix", "3", data=data)[0])["include"]
+        self.assertEqual([(p["shard"], p["estimated_ms"]) for p in plan], [(1, 6000), (3, 9000)])
+        script = "import sys;[print('grid-case ok', name) for name in sys.argv[1:]]"
+
+        def part(i, code=0):
+            return self.cli("shard", "3", str(i), "--", sys.executable, "-ISB", "-c", script,
+                            data=data, code=code)[0]
+
+        part(2, code=2)
+        receipts = [json.loads(part(i)) for i in (3, 1)]
+
+        def verify(items, code=2):
+            return self.cli("verify", "3", data=json.dumps(dict(work=work, receipts=items)),
+                            code=code)[0]
+
+        self.assertIn("All 3 cases passed once.", verify(receipts, code=0))
+        verify(receipts[:1])
+        verify([dict(receipts[0], shard=2), receipts[1]])
+        verify(receipts + [dict(receipts[0], shard=2, cases=[])])
+        work["workers"][1]["ready_ms"] -= 1
+        verify(receipts)
+        for invalid in ([], work["workers"][:2], work["workers"] * 2):
+            self.cli("matrix", "3", data=json.dumps(dict(work, workers=invalid)), code=2)
+        for change in [dict(time_percent=0), dict(time_percent=10001), dict(ready_ms=-1),
+                       dict(ready_ms=86400001), dict(host="example"), dict(time_percent=1.5)]:
+            workers = [dict(work["workers"][0], **change), *work["workers"][1:]]
+            self.cli("matrix", "3", data=json.dumps(dict(work, workers=workers)), code=2)
+
+    def test_ready_work_precedes_a_later_reservation_in_the_preview(self):
+        for check in ("hold", "pinned", "flex"):
+            self.check(check)
+        self.batch([
+            dict(check="hold", on={"local": 6000}),
+            dict(check="pinned", on={"local": 5000}),
+            dict(check="flex", on={"local": 100, "other": 7000}),
+        ])
+        plan = json.loads(self.cli("plan", "sample", VAPOR_GRID_MAX_WAIT="30")[0])
+        self.assertEqual([step["start_ms"] for step in plan["steps"]], [0, 0, 6000])
+        self.assertCountEqual([step["check"] for step in plan["steps"][:2]], ["hold", "flex"])
+
+    def test_shorter_job_first_can_meet_both_start_deadlines(self):
+        self.check("long")
+        self.check("short")
+        self.batch([dict(check="long", on={"local": 5000}),
+                    dict(check="short", on={"local": 100})])
+        plan = json.loads(self.cli("plan", "sample", VAPOR_GRID_MAX_WAIT="0.5")[0])
+        self.assertTrue(plan["complete"], plan)
+        self.assertEqual([(s["check"], s["start_ms"]) for s in plan["steps"]],
+                         [("short", 0), ("long", 100)])
+        # Both deadlines start when the common prerequisite finishes.
+        self.check("setup")
+        self.batch([dict(check="setup", on={"local": 7000}),
+                    dict(check="long", needs=["setup"], on={"local": 5000}),
+                    dict(check="short", needs=["setup"], on={"local": 100})])
+        plan = json.loads(self.cli("plan", "sample", VAPOR_GRID_MAX_WAIT="0.5")[0])
+        self.assertTrue(plan["complete"], plan)
+        self.assertEqual([(s["check"], s["start_ms"]) for s in plan["steps"]],
+                         [("setup", 0), ("short", 7000), ("long", 7100)])
+
     def test_keep_the_only_fitting_slot_for_the_pinned_job(self):
         self.check("flex", mem=0.6)
         self.check("pinned", mem=0.6)
@@ -294,6 +364,41 @@ class Batch(unittest.TestCase):
         waiting = plan(3000)
         self.assertEqual(waiting["flex"]["target"], "local")
         self.assertEqual(max(s["finish_ms"] for s in waiting.values()), 1500)
+
+    def test_wait_for_this_batch_to_free_memory_before_a_slower_handoff(self):
+        # A pinned check is running when a dependency finishes. Its slot is
+        # cheaper to wait for than sending the next check to a slow peer.
+        def until(marker):
+            return ("end=time.monotonic()+10;"
+                    f"""exec("while not (root/'{marker}').exists() and time.monotonic()<end: time.sleep(.01)");"""
+                    f"assert (root/'{marker}').exists()")
+
+        self.check("hold", "(root/'ready').touch();" + until("go"), mem=0.6)
+        self.check("prepare", until("ready"))
+        self.check("release", "(root/'go').touch()")
+        self.check("flex", mem=0.6)
+        self.batch(
+            [
+                dict(check="hold", on={"local": 3000}),
+                dict(check="prepare", on={"local": 100}),
+                # A late release must not hide hold's predicted return.
+                dict(check="release", needs=["prepare"], on={"local": 1}),
+                dict(check="flex", needs=["prepare"], on={"local": 100, "builder": 60000}),
+            ],
+            slots={"local": 2},
+        )
+        # The invalid path makes any attempted handoff fail before a connection.
+        limits = dict(VAPOR_GRID_POOL_GB="1", VAPOR_GRID_SSH_CONFIG="invalid", VAPOR_GRID_MAX_WAIT="15")
+        preview = json.loads(self.cli("plan", "sample", **limits)[0])
+        self.assertEqual({s["target"] for s in preview["steps"]}, {"local"})
+        self.assertTrue(preview["complete"])
+        try:
+            self.cli("batch", "sample", **limits)
+        finally:
+            (self.home / "go").touch()
+        events = json.loads(self.cli("history", "sample")[0])
+        self.assertEqual([(r["check"], r["target"]) for r in events if r["check"] == "flex"],
+                         [("flex", "local")])
 
     def test_one_available_reservation_and_another_destination(self):
         self.check("one", mem=0.6)

@@ -47,6 +47,10 @@ if url == prefix:
 elif url == prefix + "/actions/workflows/ci.yml/runs?event=push&head_sha=" + sha + "&per_page=2":
     active = dict(id=81, event="push", run_attempt=2, workflow_id=83, path=workflow["path"],
                   status="in_progress", conclusion=None, head_sha=sha, repository=repo, head_repository=repo)
+    if case == "nearly-finished":
+        import datetime
+        instant = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=9)
+        active.update(run_started_at=instant.strftime("%Y-%m-%dT%H:%M:%SZ"))
     if case == "completed":
         active.update(status="completed",conclusion="success")
     if case == "foreign":
@@ -63,6 +67,8 @@ elif url == run:
     result = dict(id=81, event="push", run_attempt=2, workflow_id=83, path=workflow["path"],
                   status="completed", conclusion="success", head_sha=sha,
                   repository=repo, head_repository=repo)
+    if case == "nearly-finished":
+        result.update(run_started_at="2026-12-31T23:57:02Z",updated_at="2027-01-01T00:06:12Z")
     if case == "pending":
         result.update(status="queued", conclusion=None)
     if case == "cancel-watch":
@@ -262,6 +268,97 @@ class Actions(unittest.TestCase):
             self.assertFalse(self.calls.exists())
         self.cli("whole", "missing")
         self.cli("ambiguous", "test (1)")
+
+    def test_estimate_compares_remaining_work_and_keeps_the_whole_gate(self):
+        home = self.project.parent
+        cfg = home / ".config/vapor-grid"
+        cfg.mkdir(mode=0o700, parents=True)
+        local = home / "ran"
+        checks = {
+            k: dict(cwd=str(self.project), mem=0.1, command=[
+                sys.executable, "-c", f"print('{k}',file=open({str(local)!r},'a'))"
+            ]) for k in ("covered", "manual")
+        }
+        (cfg / "checks.json").write_text(json.dumps(checks))
+        policy = dict(repo="sample/tools", workflow="ci.yml", workflow_ms=600000,
+                      checks={"covered": ["test (2)"]})
+        batch = dict(jobs=[dict(check=k, on=dict(local=ms))
+                           for k, ms in (("covered", 120000), ("manual", 30000))],
+                     actions=policy)
+        queue = home / "queue"
+
+        def call(scenario="whole", action="batch", code=0, **settings):
+            (cfg / "batches.json").write_text(json.dumps({"suite": batch}))
+            self.calls.unlink(missing_ok=True)
+            local.unlink(missing_ok=True)
+            env = dict(self.env, SCENARIO=scenario, VAPOR_GRID_LOAD="0",
+                       VAPOR_GRID_SQUEEZE="0", VAPOR_GRID_MAX_WAIT="800",
+                       VAPOR_GRID_STATE=str(queue))
+            proc = subprocess.run([BIN, action, "suite"], cwd=home, env={**env, **settings},
+                                  capture_output=True, text=True, timeout=25)
+            self.assertEqual(proc.returncode, code, proc.stderr)
+            if action == "plan":
+                self.assertFalse(self.calls.exists())
+                return json.loads(proc.stdout).get("comparison")
+            return sorted(local.read_text().splitlines()) if local.exists() else []
+
+        preview = call(action="plan")
+        self.assertEqual(preview["direct_ms"], 150000)
+        self.assertEqual(preview["with_actions_ms"], 600000)
+        self.assertFalse(preview["join"])
+        self.assertIsNone(call(action="plan", VAPOR_GRID_LOCAL="1"))
+        self.assertIsNone(call(action="plan", VAPOR_GRID_MAX_WAIT="0"))
+        blocked = call(action="plan", VAPOR_GRID_SQUEEZE="1")
+        self.assertIsNone(blocked["direct_ms"])
+        self.assertIsNone(blocked["with_actions_ms"])
+        self.assertTrue(blocked["join"])
+        self.assertEqual(call(), ["covered", "manual"])
+        self.assertEqual(len(self.calls.read_text().splitlines()), 1)
+        self.assertEqual(call("nearly-finished"), ["manual"])
+        history = queue / "history.json"
+        original = history.read_bytes()
+        observed = [e for e in json.loads(original) if "actions" in e]
+        self.assertEqual([(e["workflow_ms"], e["actions"]) for e in observed], [(550000, [81, 2])])
+
+        def duration(run, ms, attempt=2, **extra):
+            return dict(observed[0], actions=[run, attempt], workflow_ms=ms, **extra)
+
+        ignored = [
+            duration(100, 2000, recipe="other"),
+            duration(101, 2000, outcome="failed", code=1),
+            duration(102, 2000, timestamp_ms=0),
+            duration(103, 2000, timestamp_ms=2**60),
+            duration(104, 86400001),
+            duration(105, 0),
+            duration(106, None),
+        ]
+        # Repeated jobs from one workflow must not overweight that attempt.
+        samples = [duration(81, 550000)] * 9 + [duration(82, 180000)]
+        history.write_text(json.dumps(samples + ignored))
+        self.assertEqual(call(action="plan")["workflow_ms"], 600000)
+        samples.append(duration(82, 110000, attempt=3))
+        history.write_text(json.dumps(samples + ignored))
+        self.assertEqual(call(action="plan")["workflow_ms"], 180000)
+        newest = [duration(200 + i, 30000 + i * 1000) for i in range(9)]
+        history.write_text(json.dumps(samples + newest + ignored))
+        learned = call(action="plan")
+        self.assertEqual(learned["workflow_ms"], 34000)
+        self.assertEqual(learned["with_actions_ms"], 40000)
+        self.assertTrue(learned["join"])
+        history.write_bytes(original)
+        self.assertEqual(call("nearly-finished", VAPOR_GRID_MAX_WAIT="1"), ["covered", "manual"])
+        self.assertEqual(call("nearly-finished", VAPOR_GRID_LOCAL="1"), ["covered", "manual"])
+        self.assertFalse(self.calls.exists())
+        # Unmapped work can mask an entire workflow wait. Prefer a tie on CI.
+        batch["jobs"][1]["on"]["local"] = 700000
+        self.assertTrue(call(action="plan")["join"])
+        self.assertEqual(call("skipped", code=2), ["manual"])
+        self.assertEqual(call("foreign", code=2), [])
+        for value in (0, -1, 86400001, "600000", True):
+            policy["workflow_ms"] = value
+            with self.subTest(value=value):
+                self.assertEqual(call(code=2), [])
+                self.assertFalse(self.calls.exists())
 
     def test_join_rechecks_current_attempt_after_local_sibling(self):
         home = self.project.parent

@@ -134,6 +134,8 @@ pub struct Job {
     disk: Option<(u64, f64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<String>,
 }
 impl Job {
     pub fn new(mem: f64, key: Option<String>, label: String) -> Self {
@@ -150,6 +152,7 @@ impl Job {
             peer: None,
             disk: None,
             output: None,
+            attempt: None,
         }
     }
     pub fn named(id: &str, c: &Check) -> Result<Self> {
@@ -247,6 +250,21 @@ impl View {
             capacity,
             disk,
         })
+    }
+
+    // Temporarily remove this coordinator's reservations from a prediction.
+    // Its planner accounts for their release times. Keep every other batch,
+    // every untagged job, and all earlier waiters in the capacity reading.
+    pub fn project(&mut self, attempt: &str) -> Vec<Job> {
+        self.state
+            .running
+            .extract_if(.., |job| job.attempt.as_deref() == Some(attempt))
+            .collect()
+    }
+
+    pub fn restore(&mut self, jobs: Vec<Job>) {
+        self.state.running.extend(jobs);
+        debug_assert_eq!(self.state.running.len(), self.original);
     }
 
     pub fn local_capacity(&self) -> crate::plan::LocalCapacity {
@@ -619,7 +637,7 @@ pub fn status(jobs_only: bool) -> Result<()> {
         }
         println!(
             "{} of {:.2} GB reserved. Local starts {}.",
-            running.iter().map(|j| j.mem).sum::<f64>(),
+            running.iter().fold(0.0, |total, job| total + job.mem),
             c.admission_pool(),
             if c.paused {
                 "paused"
@@ -700,6 +718,7 @@ mod tests {
             peer: None,
             disk: None,
             output: None,
+            attempt: None,
         }
     }
 
@@ -743,6 +762,47 @@ mod tests {
         assert!(state.peer_free("west", 2));
         assert!(!state.peer_free("west", 1));
         assert!(!state.running[0].peer.as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn predictions_only_omit_this_attempt_and_restore_all_live_exclusions() {
+        let mut mine = job(1, 1.);
+        mine.attempt = Some("mine".into());
+        let mut other = job(2, 2.);
+        other.attempt = Some("other".into());
+        let mut view = View {
+            original: 4,
+            state: State {
+                running: vec![mine.clone(), mine.for_peer("west"), other, job(3, 1.)],
+                waiting: vec![job(4, 0.5)],
+            },
+            capacity: Capacity {
+                pool: 5.,
+                free: None,
+                pressure: None,
+                paused: false,
+                load: None,
+            },
+            disk: Some(Disk {
+                free: Some(144 << 30),
+                reserve: 64,
+                per_job: 20,
+                sampled: Instant::now(),
+            }),
+        };
+        for _ in 0..3 {
+            let held = view.project("mine");
+            assert_eq!(view.local_capacity().gb, 2.);
+            assert_eq!(view.local_capacity().slots, 2);
+            assert_eq!(view.state.waiting.len(), 1);
+            assert!(view.state.peer_free("west", 1));
+            view.restore(held);
+            assert_eq!(view.local_capacity().gb, 1.);
+            assert_eq!(view.local_capacity().slots, 1);
+            assert!(!view.state.peer_free("west", 1));
+            view.reserve(&job(5, 0.1), "local");
+            view.reset();
+        }
     }
 
     #[test]

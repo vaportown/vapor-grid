@@ -77,6 +77,8 @@ def exercise(binary, name):
                 if up and reachable.issuperset(job["needs"]):
                     reachable.add(key)
             finish, events = {}, {}
+            starts = [step["start_ms"] for step in result["steps"]]
+            assert starts == sorted(starts)
             for step in result["steps"]:
                 key, host = step["check"], step["target"]
                 start, end = step["start_ms"], step["finish_ms"]

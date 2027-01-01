@@ -28,6 +28,11 @@ class Native(unittest.TestCase):
     test_permissions = old.Portable.test_unconfigured_group_writable_parent
     test_invalid = old.Portable.test_invalid_config_cannot_launch
 
+    def test_idle_queue_displays_zero_reserved(self):
+        status = self.cli("status").stdout
+        self.assertIn("0 of ", status)
+        self.assertNotIn("-0 of ", status)
+
     def test_run_lane_preserves_existing_names(self):
         for name in [".build", "_render", "-job"]:
             self.cli("run", "--lane", name, "--", sys.executable, "-c", "pass")

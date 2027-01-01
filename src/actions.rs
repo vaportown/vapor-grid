@@ -14,6 +14,8 @@ use std::{
 
 const JOB_LIMIT: usize = 500;
 const PAGE: usize = 100;
+pub const MAX_WAIT: Duration = Duration::from_secs(900);
+pub const POLL: Duration = Duration::from_secs(10);
 
 struct Request<'a> {
     repo: &'a str,
@@ -226,13 +228,34 @@ struct Run {
     event: String,
     head_sha: String,
     head_branch: Option<String>,
+    run_started_at: Option<String>,
+    updated_at: Option<String>,
     repository: Repository,
     head_repository: Repository,
     status: String,
     conclusion: Option<String>,
 }
 
+fn timestamp(value: Option<&str>) -> Option<u64> {
+    chrono::DateTime::parse_from_rfc3339(value?)
+        .ok()?
+        .timestamp_millis()
+        .try_into()
+        .ok()
+}
+
 impl Run {
+    // Time hints never prove the identity or outcome of an attempt.
+    fn elapsed_ms(&self, at: u64) -> Option<u64> {
+        at.checked_sub(timestamp(self.run_started_at.as_deref())?)
+            .filter(|ms| *ms <= crate::plan::DAY_MS)
+    }
+
+    fn duration_ms(&self) -> Option<u64> {
+        self.elapsed_ms(timestamp(self.updated_at.as_deref())?)
+            .filter(|ms| *ms > 0)
+    }
+
     fn passed(
         &self,
         req: &Request<'_>,
@@ -338,6 +361,8 @@ pub struct Policy {
     pub repo: String,
     pub workflow: String,
     pub checks: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_ms: Option<u64>,
 }
 
 pub struct Watch {
@@ -353,12 +378,13 @@ pub struct Watch {
 }
 
 impl Watch {
-    pub fn finish(mut self, root: &Path, head: &str) -> Result<(i32, u64)> {
+    pub fn finish(mut self, root: &Path, head: &str) -> Result<(i32, u64, Option<u64>)> {
         let code = self.process.0.wait()?.code().unwrap_or(255);
         let elapsed = self
             .elapsed
             .join()
             .map_err(|_| anyhow!("Actions observer interrupted"))??;
+        let mut workflow_ms = None;
         if code == 0 {
             // A rerun can replace a successful attempt while siblings finish.
             // Recheck the latest attempt against the identity seen at discovery.
@@ -372,8 +398,9 @@ impl Watch {
                     && checkout(root, req.repo)? == head,
                 "the run or checkout changed while local checks ran"
             );
+            workflow_ms = latest.duration_ms();
         }
-        Ok((code, elapsed))
+        Ok((code, elapsed, workflow_ms))
     }
 }
 
@@ -391,6 +418,11 @@ impl Policy {
 
     pub fn validate(&self, jobs: &[crate::plan::Task]) -> Result<()> {
         request(&self.args(1, 1))?;
+        ensure!(
+            self.workflow_ms
+                .is_none_or(|ms| (1..=crate::plan::DAY_MS).contains(&ms)),
+            "set workflow_ms between 1 and 86400000"
+        );
         ensure!(
             !self.checks.is_empty(),
             "map a check to one or more Actions jobs"
@@ -411,7 +443,12 @@ impl Policy {
         Ok(())
     }
 
-    pub fn active(&self, root: &Path, head: &str) -> Result<Option<Watch>> {
+    pub fn active(
+        &self,
+        root: &Path,
+        head: &str,
+        prefer: impl FnOnce(u64) -> Result<bool>,
+    ) -> Result<Option<Watch>> {
         #[derive(Deserialize)]
         struct Candidates {
             total_count: usize,
@@ -461,6 +498,9 @@ impl Policy {
                 && !run.passed(&request(&args)?, &run.repository, &workflow, head)?,
             "unexpected workflow candidate"
         );
+        if !prefer(run.elapsed_ms(crate::history::millis()).unwrap_or(0))? {
+            return Ok(None);
+        }
         let started = Instant::now();
         let mut process = peer::Transport(
             Command::new(env::current_exe()?)
@@ -506,7 +546,7 @@ pub fn run(args: &[String]) -> Result<i32> {
     let root = env::current_dir()?;
     let head = checkout(&root, req.repo)?;
     let gh = Github::find(&root)?.context("install the GitHub CLI and sign in to GitHub.com")?;
-    let wait = queue::settings()?.wait.min(Duration::from_secs(900));
+    let wait = queue::settings()?.wait.min(MAX_WAIT);
     let base = format!("repos/{}", req.repo);
     let repo: Repository = gh.get(&base)?;
     ensure!(
@@ -529,7 +569,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             eprintln!("vapor-grid: the run is pending. Check its status on GitHub.");
             return Ok(75);
         }
-        thread::sleep(remaining.min(Duration::from_secs(10)));
+        thread::sleep(remaining.min(POLL));
     }
     let count = verify_jobs(&req, &head, |page| {
         gh.get(&format!(
@@ -553,6 +593,30 @@ pub fn run(args: &[String]) -> Result<i32> {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn elapsed_time_uses_the_attempt_start_and_drops_bad_intervals() {
+        let mut run: Run = serde_json::from_value(json!({
+            "id":1,"workflow_id":2,"path":"ci.yml","event":"push","run_attempt":2,
+            "head_sha":"a","status":"in_progress","repository":{"id":1,"full_name":"a/b"},
+            "head_repository":{"id":1,"full_name":"a/b"},
+            "created_at":"2020-01-01T00:00:00Z","run_started_at":"2026-12-31T23:59:40Z",
+            "updated_at":"2027-01-01T00:00:10Z"
+        }))
+        .unwrap();
+        assert_eq!(run.duration_ms(), Some(30_000));
+        assert_eq!(run.elapsed_ms(12), None);
+        for time in [
+            None,
+            Some("invalid"),
+            Some("1960-01-01T00:00:00Z"),
+            Some("2026-01-01T00:00:00Z"),
+            Some("2027-01-01T00:00:11Z"),
+        ] {
+            run.run_started_at = time.map(String::from);
+            assert_eq!(run.duration_ms(), None);
+        }
+    }
 
     #[test]
     fn api_paths_only_accept_identifiers() {

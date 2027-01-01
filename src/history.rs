@@ -63,6 +63,8 @@ pub struct Sample {
     pub recipe: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actions: Option<[u64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_ms: Option<u64>,
 }
 
 impl Sample {
@@ -89,16 +91,45 @@ pub fn show(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn estimates(recipe: &str) -> Result<BTreeMap<(String, String), u64>> {
-    let mut groups = BTreeMap::<_, Vec<_>>::new();
+fn recent(recipe: &str) -> Result<impl Iterator<Item = Sample>> {
     let now = millis();
-    for row in read()?.into_iter().rev() {
-        if row.recipe != recipe
-            || row.actions.is_some()
-            || row.outcome != "passed"
-            || row.timestamp_ms > now
-            || now - row.timestamp_ms > 7 * 86_400_000
-        {
+    Ok(read()?.into_iter().rev().filter(move |row| {
+        row.recipe == recipe
+            && row.outcome == "passed"
+            && row.timestamp_ms <= now
+            && now - row.timestamp_ms <= 7 * crate::plan::DAY_MS
+    }))
+}
+
+fn median(mut times: Vec<u64>) -> Option<u64> {
+    if times.len() < 3 {
+        return None;
+    }
+    times.sort_unstable();
+    Some(times[times.len() / 2])
+}
+
+pub struct Estimates {
+    pub checks: BTreeMap<(String, String), u64>,
+    pub workflow_ms: Option<u64>,
+}
+
+pub fn estimates(recipe: &str) -> Result<Estimates> {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    let mut runs = std::collections::BTreeSet::new();
+    let mut workflows = Vec::new();
+    for row in recent(recipe)? {
+        // An attempt can cover several jobs. Count its full duration once,
+        // independent of how long this client waited for it.
+        if let Some(ids) = row.actions {
+            if workflows.len() < 9
+                && let Some(ms) = row
+                    .workflow_ms
+                    .filter(|ms| (1..=crate::plan::DAY_MS).contains(ms))
+                && runs.insert(ids)
+            {
+                workflows.push(ms);
+            }
             continue;
         }
         let seen = groups.entry((row.check, row.target)).or_default();
@@ -106,16 +137,14 @@ pub fn estimates(recipe: &str) -> Result<BTreeMap<(String, String), u64>> {
             seen.push(row.elapsed_ms.max(1));
         }
     }
-    Ok(groups
+    let checks = groups
         .into_iter()
-        .filter_map(|(key, mut times)| {
-            if times.len() < 3 {
-                return None;
-            }
-            times.sort_unstable();
-            Some((key, times[times.len() / 2]))
-        })
-        .collect())
+        .filter_map(|(key, times)| median(times).map(|ms| (key, ms)))
+        .collect();
+    Ok(Estimates {
+        checks,
+        workflow_ms: median(workflows),
+    })
 }
 
 #[derive(Serialize, Deserialize)]

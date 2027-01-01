@@ -122,7 +122,7 @@ The preview reads the queue and local capacity without contacting a peer or GitH
 
 To offer the portable suite to a [prepared server](#use-a-linux-server-or-vps), approve the same name and exact command there with `vapor-grid allow`. Use native Grid 2026.12.31 or later on both computers. Change that check’s `on` to `{"local": 12000, "builder": 9000}`. Each key other than `local` authorizes the SSH alias for that check. The receiver checks the approved arguments and clean Git revision before launch and again after a successful command. Use `VAPOR_GRID_LOCAL=1` to prevent SSH and Actions access.
 
-Grid compares predicted finish times, including prerequisites, busy slots, and lanes. It tries alternative schedules on small graphs and plans again when a check finishes or a destination declines. The starting estimates give way to the median of up to nine successful timings from the past week once a placement has three samples. The private history keeps up to 1,024 measurements without command output. A failed check stops new launches. Exit 75 means work could not start in time or a watched run is pending. Exit 255 calls for inspecting the original job before retrying.
+Grid compares predicted finish times, including prerequisites, busy slots, and lanes. It tries alternative schedules on small graphs and plans again when a check finishes or a destination declines. A check can wait for another check in the batch to free a slot when that predicts an earlier finish than a handoff. Each launch must pass the live queue checks. The starting estimates give way to the median of up to nine successful timings from the past week once a placement has three samples. The private history keeps up to 1,024 measurements without command output. A failed check stops new launches. Exit 75 means work could not start in time or a watched run is pending. Exit 255 calls for inspecting the original job before retrying.
 
 To let two terminals wait on the same live batch, add `"share": true` and a versioned `"environment": "toolchain-7"` to the batch. Use this only for repeatable checks whose inputs are fixed by the checkout, command, and declared environment. Update the name when dependencies or remote tools change. Grid compares the approved batch, revision, direct executables, and restricted environment. Followers get the exit status. Only the leader streams output. A later invocation runs again. Leave sharing off for independent verification gates.
 
@@ -138,6 +138,20 @@ printf '%s\n' "$work" | "$grid" matrix 2
 ```
 
 The input has a full Git `revision`, an optional `context` such as `linux-123-1` for the platform, run, and attempt, and a `cases` array of objects such as `{"id":"graph-0","ms":40}`. Use unique case names and positive durations. `matrix` returns a GitHub Actions `include` list with up to 256 shards. It sorts long cases first and searches for a shorter split for inventories with up to ten cases.
+
+If workers start at different times or run at different speeds, add a `workers` array to the inventory. With Grid 2027.1.1 or later, this input gives the second worker a six-second startup delay. It takes half the reference time for each case.
+
+```sh
+printf '%s\n' '{
+  "revision":"1111111111111111111111111111111111111111",
+  "workers":[{"ready_ms":0,"time_percent":100},{"ready_ms":6000,"time_percent":50}],
+  "cases":[{"id":"parser","ms":10000},{"id":"renderer","ms":8000}]
+}' | vapor-grid matrix 2
+```
+
+The first worker takes `parser` and the second takes `renderer`. Both finish at an estimated 10 seconds. With a 20-second startup delay the first worker takes both cases. Include one entry per requested position. `ready_ms` ranges from 0 to 86,400,000. `time_percent` ranges from 1 to 10,000 and applies to each case, rounded up to a whole millisecond. For two specified workers, Grid compares alternative splits of up to 64 cases. It keeps the initial split if it reaches the search limit.
+
+Run only the positions listed in `include`, using each entry’s original `shard` number. Positions start at 1. A late worker can get no cases, leaving a gap in the numbers. Keep the original inventory, worker order, and requested count for `shard` and `verify`. Assign each position to a trusted runner in the workflow.
 
 Run each shard in a clean checkout. This example sends the first partition’s case names to a test driver as separate arguments.
 
@@ -169,7 +183,11 @@ To let the `review` batch join an active push, add this field to that batch.
 }
 ```
 
-Map only independent checks that the named jobs cover. Checks with prerequisites, dependents, or individual case reports run separately. Grid joins a single matching active run, checks its identity again after local work, and never treats a previous completion as a fresh batch. Without a match it can run the saved checks. Grid never uploads a checkout, dispatches a workflow, or registers a runner through this interface.
+Map only independent checks that the named jobs cover. Checks with prerequisites, dependents, or individual case reports run separately. By default, Grid joins a single matching active run. It checks the run’s identity again after local work and never treats a previous completion as a fresh batch. Without a match it can run the saved checks. Grid never uploads a checkout, dispatches a workflow, or registers a runner through this interface.
+
+With native Grid 2027.1.1 or later, add `"workflow_ms": 140000` inside `actions` to compare the time to finish the whole batch. Use the duration of the full workflow in milliseconds, from 1 to 86,400,000. The portable check above takes an estimated 12 seconds. If the other checks take 13 seconds together, a new 140-second workflow would delay the result. With 8 seconds left on the run, Grid can wait for the next poll while those other checks run.
+
+`vapor-grid plan review` shows the comparison at the start of a hypothetical run, without contacting GitHub. A missing finish time (`null`) means the queue cannot place every check. `vapor-grid batch review` uses the active attempt’s age and prints its decision on stderr. Grid prefers a tie on Actions and skips a wait beyond the configured limit or 15 minutes, whichever is shorter. A missing start time or an overdue run gets the full estimate. After three successful attempts, Grid uses the median of up to nine distinct attempts for the same batch configuration in the past week. Each attempt counts once, even if it covered several checks.
 
 Use each repository’s own workflow and [eligible standard runners](https://docs.github.com/en/billing/concepts/product-billing/github-actions) for its software. A provider such as Cloudflare can supply Linux runners through an approved workflow. The provider controls admission and billing. A runner label gives no cost guarantee.
 
