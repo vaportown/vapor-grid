@@ -24,6 +24,16 @@ struct Work {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     context: Option<String>,
     cases: Vec<Case>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workers: Option<Vec<Worker>>,
+}
+
+// Positions refer to trusted workflow slots, never machine names or commands.
+#[derive(Serialize, Deserialize, Clone, Copy)]
+#[serde(deny_unknown_fields)]
+struct Worker {
+    ready_ms: u64,
+    time_percent: u64,
 }
 
 #[derive(Serialize, Clone)]
@@ -33,6 +43,20 @@ struct Part {
     plan: String,
     cases: Vec<String>,
     estimated_ms: u64,
+    #[serde(skip)]
+    time_percent: u64,
+}
+
+impl Part {
+    fn finish(&self, job: &Case) -> u64 {
+        self.estimated_ms + self.cost(job)
+    }
+
+    fn cost(&self, job: &Case) -> u64 {
+        // With the bounds below, even a whole inventory on the slowest
+        // worker fits in u64. Every case consumes at least one millisecond.
+        (job.ms * self.time_percent).div_ceil(100)
+    }
 }
 
 #[derive(Deserialize)]
@@ -59,29 +83,94 @@ struct Test {
 }
 
 fn longest(parts: &[Part]) -> u64 {
-    parts.iter().map(|p| p.estimated_ms).max().unwrap_or(0)
+    parts
+        .iter()
+        .filter(|p| !p.cases.is_empty())
+        .map(|p| p.estimated_ms)
+        .max()
+        .unwrap_or(0)
 }
 
-// For small inventories search all distinct load partitions that can beat
-// the greedy result. Jobs in equal-load bins can be exchanged.
-fn improve(remaining: &[Case], parts: &mut [Part], best: &mut Vec<Part>) {
+// Slots are interchangeable only with equal release times and rates.
+// Keep the original enumeration order and coverage for unweighted plans.
+fn improve(
+    remaining: &[Case],
+    parts: &mut [Part],
+    best: &mut Vec<Part>,
+    weighted: bool,
+    budget: &mut usize,
+) {
+    if *budget == 0 {
+        return;
+    }
+    *budget -= 1;
+    let bound = longest(best);
     let Some((job, rest)) = remaining.split_first() else {
-        if parts.iter().all(|p| !p.cases.is_empty()) && longest(parts) < longest(best) {
+        if (weighted || parts.iter().all(|p| !p.cases.is_empty())) && longest(parts) < bound {
             *best = parts.to_vec();
         }
         return;
     };
     let mut seen = BTreeSet::new();
     for i in 0..parts.len() {
+        if *budget == 0 {
+            break;
+        }
         let cost = parts[i].estimated_ms;
-        if cost + job.ms >= longest(best) || !seen.insert(cost) {
+        let end = parts[i].finish(job);
+        if end >= bound || !seen.insert((cost, parts[i].time_percent)) {
             continue;
         }
-        parts[i].estimated_ms += job.ms;
+        parts[i].estimated_ms = end;
         parts[i].cases.push(job.id.clone());
-        improve(rest, parts, best);
+        improve(rest, parts, best, weighted, budget);
         parts[i].cases.pop();
         parts[i].estimated_ms = cost;
+    }
+}
+
+// A pair of workers can compare both assignments well beyond ten cases.
+// Keep only finish times for which no other prefix is as fast on both
+// workers. A bit per case identifies the split. Fall back to the initial
+// plan if distinct durations create too many alternatives.
+fn improve_pair(cases: &[Case], mut parts: Vec<Part>, best: &mut Vec<Part>) {
+    let bound = longest(best);
+    let mut frontier = vec![(0_u64, 0_u64, 0_u64)];
+    let mut budget = 65_536;
+    for (i, case) in cases.iter().enumerate() {
+        if frontier.is_empty() || frontier.len() > budget {
+            return;
+        }
+        budget -= frontier.len();
+        let mut next = Vec::new();
+        for (a, b, mask) in frontier {
+            let left = a.max(parts[0].estimated_ms) + parts[0].cost(case);
+            let right = b.max(parts[1].estimated_ms) + parts[1].cost(case);
+            if left < bound {
+                next.push((left, b, mask));
+            }
+            if right < bound {
+                next.push((a, right, mask | (1 << i)));
+            }
+        }
+        next.sort_unstable();
+        let mut fastest = bound;
+        next.retain(|&(_, b, _)| {
+            if b >= fastest {
+                return false;
+            }
+            fastest = b;
+            true
+        });
+        frontier = next;
+    }
+    if let Some((_, _, mask)) = frontier.into_iter().min_by_key(|&(a, b, _)| a.max(b)) {
+        for (i, job) in cases.iter().enumerate() {
+            let part = &mut parts[((mask >> i) & 1) as usize];
+            part.estimated_ms = part.finish(job);
+            part.cases.push(job.id.clone());
+        }
+        *best = parts;
     }
 }
 
@@ -104,32 +193,65 @@ fn partition(mut work: Work, count: usize) -> Result<Vec<Part>> {
         ensure!(
             config::name(&case.id, 160)
                 && seen.insert(&case.id)
-                && (1..=86_400_000).contains(&case.ms),
+                && (1..=crate::plan::DAY_MS).contains(&case.ms),
             "use distinct case names and durations from 1 to 86400000 ms"
         );
     }
     work.cases
         .sort_by(|a, b| b.ms.cmp(&a.ms).then(a.id.cmp(&b.id)));
-    let n = count.min(work.cases.len());
+    let weighted = work.workers.is_some();
+    if let Some(workers) = &work.workers {
+        ensure!(
+            workers.len() == count,
+            "provide one worker per shard position"
+        );
+        ensure!(
+            workers.iter().all(
+                |w| w.ready_ms <= crate::plan::DAY_MS && (1..=10_000).contains(&w.time_percent)
+            ),
+            "choose ready_ms from 0 to 86400000 and time_percent from 1 to 10000"
+        );
+    }
     let plan = config::digest(&("grid-matrix-1", count, &work));
-    let mut parts: Vec<_> = (1..=n)
-        .map(|shard| Part {
-            shard,
+    let workers = work.workers.unwrap_or_else(|| {
+        vec![
+            Worker {
+                ready_ms: 0,
+                time_percent: 100
+            };
+            count.min(work.cases.len())
+        ]
+    });
+    let mut parts: Vec<_> = workers
+        .into_iter()
+        .enumerate()
+        .map(|(i, worker)| Part {
+            shard: i + 1,
             revision: work.revision.clone(),
             plan: plan.clone(),
             cases: Vec::new(),
-            estimated_ms: 0,
+            estimated_ms: worker.ready_ms,
+            time_percent: worker.time_percent,
         })
         .collect();
     let mut best = parts.clone();
     for case in &work.cases {
-        let bucket = best.iter_mut().min_by_key(|p| p.estimated_ms).unwrap();
-        bucket.estimated_ms += case.ms;
+        let bucket = best
+            .iter_mut()
+            .min_by_key(|p| (p.finish(case), p.cases.is_empty()))
+            .unwrap();
+        bucket.estimated_ms = bucket.finish(case);
         bucket.cases.push(case.id.clone());
     }
-    if work.cases.len() <= 10 {
-        improve(&work.cases, &mut parts, &mut best);
+    if weighted && parts.len() == 2 && work.cases.len() <= u64::BITS as usize {
+        improve_pair(&work.cases, parts, &mut best);
+    } else if work.cases.len() <= 10 {
+        // Different rates remove the symmetry that bounds the original
+        // search. Limit exploration deterministically on both producer and verifier.
+        let mut budget = if weighted { 25_000 } else { usize::MAX };
+        improve(&work.cases, &mut parts, &mut best, weighted, &mut budget);
     }
+    best.retain(|p| !p.cases.is_empty());
     Ok(best)
 }
 
@@ -138,11 +260,11 @@ fn verify(reports: Reports, count: usize) -> Result<usize> {
     let mut shards = BTreeSet::new();
     let mut total = 0;
     for report in reports.receipts {
-        ensure!(
-            report.shard > 0 && report.shard <= parts.len() && shards.insert(report.shard),
-            "unknown or repeated shard"
-        );
-        let expected = &parts[report.shard - 1];
+        let expected = parts
+            .iter()
+            .find(|p| p.shard == report.shard)
+            .context("unknown shard")?;
+        ensure!(shards.insert(report.shard), "repeated shard");
         ensure!(
             report.plan == expected.plan && report.revision == expected.revision,
             "shard {} belongs to another plan or revision",
@@ -250,6 +372,100 @@ pub fn run(count: &str, check: bool) -> Result<i32> {
 mod tests {
     use super::*;
     #[test]
+    fn old_inventories_keep_their_plan_and_assignment() {
+        let work: Work = serde_json::from_value(serde_json::json!({
+            "revision":"1".repeat(40), "context":"example", "cases":[
+                {"id":"a","ms":1000},{"id":"b","ms":250},{"id":"c","ms":300}
+            ]
+        }))
+        .unwrap();
+        let parts = partition(work, 2).unwrap();
+        assert_eq!(
+            parts[0].plan,
+            "7de6de0401ea461a384ef283c88f2f50c1d98722464319288ab6e5f2b2334d58"
+        );
+        assert_eq!(parts[0].cases, ["a"]);
+        assert_eq!(parts[1].cases, ["c", "b"]);
+    }
+
+    #[test]
+    fn two_slots_can_improve_a_larger_inventory_without_delaying_a_worker() {
+        let cases = [8, 8, 7, 7, 6, 6, 5, 5, 4, 4, 4]
+            .into_iter()
+            .enumerate()
+            .map(|(i, ms)| serde_json::json!({"id":i.to_string(),"ms":ms}))
+            .collect::<Vec<_>>();
+        let mut work = serde_json::json!({
+            "revision":"1".repeat(40),
+            "workers":[{"ready_ms":0,"time_percent":100},{"ready_ms":0,"time_percent":100}],
+            "cases":cases
+        });
+        let split = |v| partition(serde_json::from_value(v).unwrap(), 2).unwrap();
+        let parts = split(work.clone());
+        assert_eq!(longest(&parts), 32);
+        assert_eq!(parts.iter().map(|p| p.cases.len()).sum::<usize>(), 11);
+        // A plan without workers keeps the original split for older verifiers.
+        work.as_object_mut().unwrap().remove("workers");
+        assert_eq!(longest(&split(work)), 34);
+    }
+
+    #[test]
+    fn different_release_times_and_rates_match_enumeration() {
+        for seed in 0..100_usize {
+            let count = 1 + seed % 3;
+            let n = 1 + (seed * 17 % 7);
+            let workers: Vec<_> = (0..count)
+                .map(|i| Worker {
+                    ready_ms: ((13 * seed + 43 * i) % 100) as u64,
+                    time_percent: (20 + ((7 * seed + 19 * i) % 210)) as u64,
+                })
+                .collect();
+            let cases: Vec<_> = (0..n)
+                .map(|i| Case {
+                    id: i.to_string(),
+                    ms: (1 + (seed * 3 + i * 17) % 37) as u64,
+                })
+                .collect();
+            // Encode every assignment as n base-count digits. An idle worker
+            // has no effect, even when it would join the run much later.
+            let expected = (0..count.pow(n as u32))
+                .map(|mut index| {
+                    let mut ends = [0_u64; 3];
+                    for case in &cases {
+                        let i = index % count;
+                        index /= count;
+                        let w = workers[i];
+                        ends[i] =
+                            ends[i].max(w.ready_ms) + (case.ms * w.time_percent).div_ceil(100);
+                    }
+                    ends.into_iter().max().unwrap()
+                })
+                .min()
+                .unwrap();
+            let parts = partition(
+                Work {
+                    revision: "a".repeat(40),
+                    context: None,
+                    cases,
+                    workers: Some(workers),
+                },
+                count,
+            )
+            .unwrap();
+            assert_eq!(longest(&parts), expected, "seed {seed}");
+            assert_eq!(
+                parts
+                    .iter()
+                    .flat_map(|p| &p.cases)
+                    .collect::<BTreeSet<_>>()
+                    .len(),
+                n
+            );
+            assert!(parts.iter().all(|p| !p.cases.is_empty()));
+        }
+    }
+
+    #[test]
     fn small_splits_match_enumeration_and_cover_every_case_once() {
         fn optimum(times: &[u64], loads: &mut [u64]) -> u64 {
             let Some((cost, rest)) = times.split_first() else {
@@ -272,6 +488,7 @@ mod tests {
             let work = Work {
                 revision: "b".repeat(40),
                 context: None,
+                workers: None,
                 cases: durations
                     .iter()
                     .enumerate()

@@ -34,6 +34,14 @@ pub struct Task {
     pub on: Map<String, u64>,
 }
 
+impl Task {
+    fn ready(&self, finish: &Map<&str, u64>) -> Option<u64> {
+        self.needs.iter().try_fold(0_u64, |at, dep| {
+            finish.get(dep.as_str()).map(|&end| at.max(end))
+        })
+    }
+}
+
 fn local() -> Map<String, u64> {
     Map::from([(LOCAL.to_owned(), 1_000)])
 }
@@ -55,12 +63,35 @@ impl Step {
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub done: Set<String>,
+    /// In-flight destination and remaining milliseconds. Zero means overdue.
     pub running: Map<String, (String, u64)>,
+    pub budgets: Map<String, std::time::Duration>,
     pub blocked: Set<(String, String)>,
     pub lanes: Map<String, String>,
     pub estimates: Map<(String, String), u64>,
     pub workflow_ms: Option<u64>,
     pub local: LocalCapacity,
+}
+
+impl Snapshot {
+    pub fn release(remaining: u64) -> u64 {
+        if remaining == 0 { u64::MAX } else { remaining }
+    }
+
+    fn finish(&self, id: &str, ready: u64, start: u64, duration: u64) -> Option<u64> {
+        // A zero wait permits immediate work. A busy slot with no predicted
+        // release is unavailable, regardless of the wait limit.
+        // Waiting for prerequisites does not consume an admission budget.
+        if start > ready
+            && self
+                .budgets
+                .get(id)
+                .is_some_and(|budget| std::time::Duration::from_millis(start - ready) >= *budget)
+        {
+            return None;
+        }
+        start.checked_add(duration)
+    }
 }
 
 /// Resources available after other processes' reservations. Unlike a fixed
@@ -98,8 +129,11 @@ impl LocalCapacity {
                     next = next.min(step.finish_ms);
                 }
             }
-            if next == u64::MAX || (gb <= self.gb && count <= self.slots) {
+            if gb <= self.gb && count <= self.slots {
                 return at;
+            }
+            if next == u64::MAX {
+                return u64::MAX;
             }
             at = next;
         }
@@ -116,20 +150,37 @@ struct Search<'a> {
     lanes: Map<&'a str, u64>,
     finish: Map<&'a str, u64>,
     choices: Vec<Choices<'a>>,
-    lane_of: &'a Map<String, String>,
-    local: &'a LocalCapacity,
+    state: &'a Snapshot,
+    delayable: Set<&'a str>,
     remaining: usize,
     best: Vec<Step>,
     bound: u64,
 }
 
 impl Search<'_> {
+    // Starting a prerequisite early can start its child's admission clock
+    // too soon. Compare later releases as well as the earliest start.
+    fn later(&self, id: &str, start: u64) -> Vec<u64> {
+        if !self.delayable.contains(id) {
+            return Vec::new();
+        }
+        let mut times: Vec<_> = self
+            .finish
+            .values()
+            .copied()
+            .filter(|&end| start < end && end < self.bound)
+            .collect();
+        times.sort_unstable();
+        times.dedup();
+        times
+    }
+
     fn improve(&mut self, partial: &mut Vec<Step>) {
         if self.remaining == 0 {
             return;
         }
         self.remaining -= 1;
-        if partial.len() == self.best.len() {
+        if partial.len() == self.choices.len() {
             let end = partial.iter().map(|s| s.finish_ms).max().unwrap_or(0);
             if end < self.bound {
                 self.best.clone_from(partial);
@@ -142,17 +193,11 @@ impl Search<'_> {
             if self.finish.contains_key(job.check.as_str()) {
                 continue;
             }
-            let lane = self.lane_of.get(&job.check).map(String::as_str);
-            let mut ready = lane.and_then(|k| self.lanes.get(k)).copied().unwrap_or(0);
-            if !job.needs.iter().all(|n| {
-                let Some(&end) = self.finish.get(n.as_str()) else {
-                    return false;
-                };
-                ready = ready.max(end);
-                true
-            }) {
+            let lane = self.state.lanes.get(&job.check).map(String::as_str);
+            let Some(ready) = job.ready(&self.finish) else {
                 continue;
-            }
+            };
+            let earliest = ready.max(lane.and_then(|k| self.lanes.get(k)).copied().unwrap_or(0));
             for k in 0..self.choices[i].1.len() {
                 let (host, ms) = self.choices[i].1[k];
                 let (slot, &free) = self.slots[host]
@@ -160,41 +205,46 @@ impl Search<'_> {
                     .enumerate()
                     .min_by_key(|(_, s)| **s)
                     .unwrap();
-                let start = self
-                    .local
-                    .earliest(partial, &job.check, host, ready.max(free));
-                // Every schedule has a chronological order. Simultaneous starts
-                // commute, so visit those in name order only.
-                if start + ms >= self.bound
-                    || partial
-                        .last()
-                        .is_some_and(|prev| (prev.start_ms, &prev.check) > (start, &job.check))
-                {
-                    continue;
-                }
-                let end = start + ms;
-                let prior = lane.and_then(|l| self.lanes.insert(l, end));
-                self.finish.insert(&job.check, end);
-                self.slots.get_mut(host).unwrap()[slot] = end;
-                partial.push(Step {
-                    check: job.check.clone(),
-                    target: host.into(),
-                    start_ms: start,
-                    finish_ms: end,
-                });
-                self.improve(partial);
-                partial.pop();
-                self.slots.get_mut(host).unwrap()[slot] = free;
-                self.finish.remove(job.check.as_str());
-                if let Some(l) = lane {
-                    if let Some(old) = prior {
-                        self.lanes.insert(l, old);
-                    } else {
-                        self.lanes.remove(l);
+                let start =
+                    self.state
+                        .local
+                        .earliest(partial, &job.check, host, earliest.max(free));
+                for start in std::iter::once(start).chain(self.later(&job.check, start)) {
+                    let Some(end) = self.state.finish(&job.check, ready, start, ms) else {
+                        continue;
+                    };
+                    // Every schedule has a chronological order. Simultaneous starts
+                    // commute, so visit those in name order only.
+                    if end >= self.bound
+                        || partial
+                            .last()
+                            .is_some_and(|prev| (prev.start_ms, &prev.check) > (start, &job.check))
+                    {
+                        continue;
                     }
-                }
-                if self.remaining == 0 {
-                    return;
+                    let prior = lane.and_then(|l| self.lanes.insert(l, end));
+                    self.finish.insert(&job.check, end);
+                    self.slots.get_mut(host).unwrap()[slot] = end;
+                    partial.push(Step {
+                        check: job.check.clone(),
+                        target: host.into(),
+                        start_ms: start,
+                        finish_ms: end,
+                    });
+                    self.improve(partial);
+                    partial.pop();
+                    self.slots.get_mut(host).unwrap()[slot] = free;
+                    self.finish.remove(job.check.as_str());
+                    if let Some(l) = lane {
+                        if let Some(old) = prior {
+                            self.lanes.insert(l, old);
+                        } else {
+                            self.lanes.remove(l);
+                        }
+                    }
+                    if self.remaining == 0 {
+                        return;
+                    }
                 }
             }
         }
@@ -312,11 +362,11 @@ impl Batch {
                 let slot = slots
                     .get_mut(host.as_str())
                     .and_then(|v| v.iter_mut().find(|s| **s == 0));
-                *slot.ok_or_else(|| anyhow::anyhow!("invalid running reservation"))? =
-                    (*remaining).max(1);
-                finish.insert(&j.check, *remaining);
+                let end = Snapshot::release(*remaining);
+                *slot.ok_or_else(|| anyhow::anyhow!("invalid running reservation"))? = end;
+                finish.insert(&j.check, end);
                 if let Some(key) = lane(j) {
-                    lanes.insert(key, *remaining);
+                    lanes.insert(key, end);
                 }
                 continue;
             }
@@ -333,13 +383,28 @@ impl Batch {
         }
         let search =
             (tasks.len() <= 8 && tasks.iter().all(|(_, times, _)| times.len() <= 4)).then(|| {
+                // Even serial placement fits within this horizon. Only a
+                // shorter child budget can justify delaying a prerequisite.
+                let active = state.running.values().map(|&(_, ms)| ms).max().unwrap_or(0);
+                let horizon = tasks.iter().fold(active, |end, (_, times, _)| {
+                    end.saturating_add(times.iter().map(|&(_, ms)| ms).max().unwrap_or(0))
+                });
+                let delayable = tasks
+                    .iter()
+                    .filter(|(job, _, _)| {
+                        state.budgets.get(&job.check).is_some_and(|&budget| {
+                            budget <= std::time::Duration::from_millis(horizon)
+                        })
+                    })
+                    .flat_map(|(job, _, _)| job.needs.iter().map(String::as_str))
+                    .collect();
                 Search {
                     slots: slots.clone(),
                     lanes: lanes.clone(),
                     finish: finish.clone(),
                     choices: tasks.clone(),
-                    lane_of: &state.lanes,
-                    local: &state.local,
+                    state,
+                    delayable,
                     remaining: 12_000,
                     best: Vec::new(),
                     bound: u64::MAX,
@@ -351,24 +416,25 @@ impl Batch {
             // fewer eligible destinations. Break remaining ties by check name.
             let mut next = None;
             for (i, (j, times, tail)) in tasks.iter().enumerate() {
-                let mut ready = lane(j).and_then(|key| lanes.get(key)).copied().unwrap_or(0);
-                let known = j.needs.iter().all(|n| {
-                    if let Some(&time) = finish.get(n.as_str()) {
-                        ready = ready.max(time);
-                        true
-                    } else {
-                        false
-                    }
-                });
-                if !known {
+                let Some(ready) = j.ready(&finish) else {
                     continue;
-                }
+                };
+                let earliest =
+                    ready.max(lane(j).and_then(|key| lanes.get(key)).copied().unwrap_or(0));
                 let Some((end, _, start, host, slot)) = times
                     .iter()
                     .filter_map(|&(h, ms)| {
                         let (k, &free) = slots[h].iter().enumerate().min_by_key(|(_, v)| **v)?;
-                        let begin = state.local.earliest(&steps, &j.check, h, ready.max(free));
-                        Some((begin + ms, h != LOCAL, begin, h, k))
+                        let begin = state
+                            .local
+                            .earliest(&steps, &j.check, h, earliest.max(free));
+                        Some((
+                            state.finish(&j.check, ready, begin, ms)?,
+                            h != LOCAL,
+                            begin,
+                            h,
+                            k,
+                        ))
                     })
                     .min()
                 else {
@@ -404,11 +470,17 @@ impl Batch {
                 finish_ms: end,
             });
         }
+        // Assigning a pinned job to a future slot can make a second task
+        // prefer an idle peer. Keep every immediate start in the first wave.
+        steps.sort_by_key(|step| step.start_ms);
         if let Some(mut search) = search
-            && steps.len() >= 2
-            && steps.len() == search.choices.len()
+            && search.choices.len() >= 2
         {
-            search.bound = steps.iter().map(|s| s.finish_ms).max().unwrap();
+            // A greedy order can strand a ready job past its deadline.
+            // Preserve that fallback until a complete assignment is found.
+            if steps.len() == search.choices.len() {
+                search.bound = steps.iter().map(|s| s.finish_ms).max().unwrap();
+            }
             search.best = steps;
             search.improve(&mut Vec::new());
             Ok(search.best)
@@ -485,6 +557,73 @@ mod tests {
     }
 
     #[test]
+    fn a_slot_must_free_before_the_deadline_and_an_overrun_keeps_its_lane() {
+        let b: Batch = serde_json::from_value(serde_json::json!({"jobs":[
+            {"check":"hold","on":{"local":550}},
+            {"check":"flex","on":{"local":100,"west":10000}},
+            {"check":"child","needs":["hold"]},
+            {"check":"peer","on":{"east":200}}
+        ]}))
+        .unwrap();
+        let mut state = Snapshot::default();
+        for id in ["hold", "peer"] {
+            state.lanes.insert(id.into(), "shared".into());
+        }
+        let plan = |remaining, budget| {
+            let mut s = state.clone();
+            s.running.insert("hold".into(), ("local".into(), remaining));
+            s.budgets
+                .insert("flex".into(), std::time::Duration::from_millis(budget));
+            b.plan(&s).unwrap()
+        };
+        let flex = |remaining, budget| {
+            plan(remaining, budget)
+                .into_iter()
+                .find(|step| step.check == "flex")
+                .unwrap()
+                .target
+        };
+        assert_eq!(flex(550, 900), "local");
+        assert_eq!(flex(550, 550), "west");
+        assert_eq!(flex(550, 0), "west");
+        let late = plan(0, 900);
+        assert_eq!(late.len(), 1);
+        assert_eq!(late[0].check, "flex");
+        assert_eq!(late[0].target, "west");
+        assert_eq!(late[0].start_ms, 0);
+    }
+
+    #[test]
+    fn starting_a_prerequisite_at_the_next_release_preserves_the_childs_budget() {
+        let batch: Batch = serde_json::from_value(serde_json::json!({"jobs":[
+            {"check":"short","on":{"local":13}},
+            {"check":"long","on":{"local":62}},
+            {"check":"prepare","on":{"west":28}},
+            {"check":"child","needs":["prepare"],"on":{"west":48}}
+        ]}))
+        .unwrap();
+        let mut state = Snapshot::default();
+        for task in &batch.jobs {
+            state
+                .budgets
+                .insert(task.check.clone(), std::time::Duration::from_millis(35));
+            if task.check != "prepare" {
+                state.lanes.insert(task.check.clone(), "shared".into());
+            }
+        }
+        let steps = batch.plan(&state).unwrap();
+        // Preparing at zero would start the child's clock 47 ms before its
+        // lane becomes free. Waiting for short leaves a 34 ms wait instead.
+        assert_eq!(
+            steps
+                .iter()
+                .map(|s| (s.check.as_str(), s.start_ms))
+                .collect::<Vec<_>>(),
+            [("short", 0), ("long", 13), ("prepare", 13), ("child", 75)]
+        );
+    }
+
+    #[test]
     fn waiting_for_known_releases_competes_with_a_faster_start_elsewhere() {
         let b: Batch = serde_json::from_value(serde_json::json!({"jobs":[
             {"check":"flex","on":{"local":10,"west":65}}
@@ -503,6 +642,11 @@ mod tests {
         state.local.slots = 1;
         assert_eq!(plan(&state), ("west".into(), 65));
         state.local.slots = 3;
+        state.local.gb = 1.5;
+        assert_eq!(plan(&state), ("west".into(), 65));
+        state.local.gb = 2.;
+        state.local.active = vec![(Snapshot::release(0), 0.75), (20, 0.5)];
+        assert_eq!(plan(&state), ("local".into(), 30));
         state.local.gb = 1.5;
         assert_eq!(plan(&state), ("west".into(), 65));
         state.local.active.clear();

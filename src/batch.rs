@@ -144,7 +144,7 @@ impl Selection {
         Ok(config::digest(&(&self.identity, binaries)))
     }
 
-    fn snapshot(&self) -> Result<Snapshot> {
+    fn snapshot(&self, wait: Duration) -> Result<Snapshot> {
         let timings = history::estimates(&self.recipe)?;
         let mut state = Snapshot {
             estimates: timings.checks,
@@ -154,6 +154,7 @@ impl Selection {
         for j in &self.batch.jobs {
             let lane = self.checks[&j.check].lane.as_ref().unwrap_or(&j.check);
             state.lanes.insert(j.check.clone(), lane.clone());
+            state.budgets.insert(j.check.clone(), wait);
         }
         Ok(state)
     }
@@ -182,7 +183,10 @@ impl Selection {
         if attempt.is_some() {
             for (id, (target, remaining)) in &state.running {
                 if target == LOCAL {
-                    state.local.active.push((*remaining, self.checks[id].mem));
+                    state
+                        .local
+                        .active
+                        .push((Snapshot::release(*remaining), self.checks[id].mem));
                 }
             }
         }
@@ -568,7 +572,7 @@ pub fn run(name: &str, preview: bool) -> Result<i32> {
             *slots = (*slots).min(limits.slots(h));
         }
     }
-    let state = set.snapshot()?;
+    let state = set.snapshot(limits.wait)?;
     if preview {
         let Forecast {
             steps,
@@ -680,6 +684,22 @@ fn distribute(
     Ok(code)
 }
 
+// A timeout must leave time for reconsidering a predicted release. Use the
+// original launch instant so planning time cannot postpone an overrun.
+fn next_wake(
+    decision: Instant,
+    now: Instant,
+    running: &Map<String, (Instant, u64)>,
+    delay: Duration,
+) -> Duration {
+    running
+        .values()
+        .map(|(since, ms)| *since + Duration::from_millis(*ms))
+        .filter(|at| *at > decision)
+        .map(|at| at.saturating_duration_since(now))
+        .fold(delay, Duration::min)
+}
+
 fn coordinate(
     set: &Selection,
     mut state: Snapshot,
@@ -710,32 +730,30 @@ fn coordinate(
         let now = Instant::now();
         retry.retain(|_, at| *at > now);
         state.blocked = retry.keys().cloned().collect();
+        // Children keep their full budget until all prerequisites finish.
         for (id, j) in &jobs {
             if !state.done.contains(id)
                 && !in_flight.contains_key(id)
                 && j.needs.iter().all(|dep| state.done.contains(dep))
             {
                 let since = ready.entry(id.clone()).or_insert(now);
-                if now.saturating_duration_since(*since) > wait && result == 0 {
+                let age = now.saturating_duration_since(*since);
+                state.budgets.insert(id.clone(), wait.saturating_sub(age));
+                if age > wait && result == 0 {
                     result = 75;
                     eprintln!("vapor-grid: {id} did not start before the wait limit");
                 }
             }
         }
         for (id, (since, estimate)) in &in_flight {
-            state.running.get_mut(id).unwrap().1 = estimate.saturating_sub(elapsed(*since)).max(1);
+            let age = now.saturating_duration_since(*since).as_millis() as u64;
+            state.running.get_mut(id).unwrap().1 = estimate.saturating_sub(age);
         }
         if result == 0 {
-            // An overrun is not a promise of capacity in one millisecond.
-            // Keep the live exclusions when a prediction is out of date or
-            // waiting for it could exhaust a ready check's admission budget.
-            let budget = remaining_budget(&ready, &state).unwrap_or(wait);
-            let predictable = !state.running.is_empty()
-                && state.running.values().all(|(_, remaining)| {
-                    *remaining > 1 && Duration::from_millis(*remaining) < budget
-                });
-            let (schedule, blocked) =
-                set.schedule(predictable.then_some(attempt), &mut state, limits)?;
+            // An overdue reservation stays occupied. Other jobs in this
+            // batch can still have useful release estimates.
+            let active = (!state.running.is_empty()).then_some(attempt);
+            let (schedule, blocked) = set.schedule(active, &mut state, limits)?;
             if in_flight.is_empty() && schedule.is_empty() && blocked != last_blocked {
                 if let Some(first) = blocked.first() {
                     eprintln!("vapor-grid: waiting for capacity ({first})");
@@ -770,17 +788,18 @@ fn coordinate(
         if in_flight.is_empty() && result != 0 {
             break;
         }
-        let time_left = remaining_budget(&ready, &state).unwrap_or(Duration::from_secs(1));
+        let time_left = remaining_budget(&ready, &state);
         let delay = retry
             .values()
             .map(|at| at.saturating_duration_since(Instant::now()))
             .min()
             .unwrap_or(Duration::from_secs(1))
             .min(Duration::from_secs(1));
-        let delay = if result == 0 {
-            delay.min(time_left)
-        } else {
-            delay
+        let delay = match time_left {
+            Some(left) if result == 0 => {
+                next_wake(now, Instant::now(), &in_flight, delay.min(left))
+            }
+            _ => delay,
         };
         let Ok(Finished {
             step,
@@ -860,6 +879,24 @@ fn coordinate(
         );
     }
     Ok(result)
+}
+
+#[test]
+fn reconsider_a_release_before_a_waiter_runs_out_of_time() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let jobs = Map::from([
+        ("early".into(), (start, 550)),
+        ("late".into(), (at(100), 1500)),
+    ]);
+    let wake = |decision, now, budget| {
+        next_wake(at(decision), at(now), &jobs, Duration::from_millis(budget)).as_millis()
+    };
+    assert_eq!(wake(120, 150, 920), 400);
+    assert_eq!(wake(120, 560, 920), 0);
+    assert_eq!(wake(550, 560, 350), 350);
+    assert_eq!(wake(1000, 1010, 940), 590);
+    assert_eq!(wake(1600, 1700, 240), 240);
 }
 
 #[test]
