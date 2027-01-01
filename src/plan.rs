@@ -157,7 +157,205 @@ struct Search<'a> {
     bound: u64,
 }
 
+/// Split independent work between two slots. Each row has one cost per
+/// destination. A missing cost forbids that assignment. An unused slot
+/// contributes zero, even when it starts late. Keep only finish times
+/// for which no other prefix is as fast on both slots. A set bit sends
+/// the corresponding item to the second slot. Keep the caller's plan
+/// when the search budget runs out or no assignment improves its bound.
+pub(crate) fn split_pair(
+    ready: [u64; 2],
+    costs: impl Iterator<Item = [Option<u64>; 2]>,
+    bound: u64,
+) -> Option<u64> {
+    let mut frontier = vec![(0_u64, 0_u64, 0_u64)];
+    let mut budget = 65_536;
+    for (i, [left, right]) in costs.enumerate() {
+        if i >= u64::BITS as usize || frontier.is_empty() || frontier.len() > budget {
+            return None;
+        }
+        budget -= frontier.len();
+        let mut next = Vec::new();
+        for (a, b, mask) in frontier {
+            if let Some(end) = left.and_then(|ms| a.max(ready[0]).checked_add(ms))
+                && end < bound
+            {
+                next.push((end, b, mask));
+            }
+            if let Some(end) = right.and_then(|ms| b.max(ready[1]).checked_add(ms))
+                && end < bound
+            {
+                next.push((a, end, mask | (1 << i)));
+            }
+        }
+        next.sort_unstable();
+        let mut fastest = bound;
+        next.retain(|&(_, b, _)| {
+            if b >= fastest {
+                return false;
+            }
+            fastest = b;
+            true
+        });
+        frontier = next;
+    }
+    frontier
+        .into_iter()
+        .min_by_key(|&(a, b, _)| a.max(b))
+        .map(|(_, _, mask)| mask)
+}
+
+#[derive(Clone, Copy)]
+enum Priority {
+    CriticalPath,
+    AlternativeCost,
+    Deadline,
+    Pair(u64),
+}
+
+fn last_finish(steps: &[Step]) -> u64 {
+    steps.iter().map(|s| s.finish_ms).max().unwrap_or(0)
+}
+
 impl Search<'_> {
+    fn pair_mask(&self) -> Option<u64> {
+        // With one slot on each host, finishing a check frees that slot.
+        // Consider only independent work. Any lane conflicts or admission
+        // limits are checked again by the regular scheduler.
+        if self.slots.len() != 2
+            || self.slots.values().any(|s| s.len() != 1)
+            || !(9..=64).contains(&self.choices.len())
+            || self
+                .choices
+                .iter()
+                .any(|(j, _, _)| j.ready(&self.finish) != Some(0))
+        {
+            return None;
+        }
+        let mut hosts = self.slots.iter();
+        let (&left, a) = hosts.next()?;
+        let (_, b) = hosts.next()?;
+        let costs = self.choices.iter().map(|(_, times, _)| {
+            let mut pair = [None; 2];
+            for &(host, ms) in times {
+                pair[usize::from(host != left)] = Some(ms);
+            }
+            pair
+        });
+        split_pair([a[0], b[0]], costs, self.bound)
+    }
+
+    fn greedy(&self, priority: Priority) -> Vec<Step> {
+        let state = self.state;
+        let lane = |job: &Task| state.lanes.get(&job.check).map(String::as_str);
+        let mut tasks = self.choices.clone();
+        if let Priority::Pair(mask) = priority {
+            // Destinations and slots both follow the same sorted map order.
+            // A pinned check already has the only legal destination.
+            for (i, (_, times, _)) in tasks.iter_mut().enumerate() {
+                if times.len() == 2 {
+                    times.swap_remove(1 - ((mask >> i) & 1) as usize);
+                }
+            }
+        }
+        let mut slots = self.slots.clone();
+        let mut lanes = self.lanes.clone();
+        let mut finish = self.finish.clone();
+        let mut steps = Vec::new();
+        while !tasks.is_empty() {
+            let mut next = None;
+            for (i, (j, times, tail)) in tasks.iter().enumerate() {
+                let Some(ready) = j.ready(&finish) else {
+                    continue;
+                };
+                let earliest =
+                    ready.max(lane(j).and_then(|key| lanes.get(key)).copied().unwrap_or(0));
+                let mut best = None;
+                let mut other = u64::MAX;
+                for &(h, ms) in times {
+                    let (k, &free) = slots[h]
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, v)| **v)
+                        .unwrap();
+                    let begin = state
+                        .local
+                        .earliest(&steps, &j.check, h, earliest.max(free));
+                    let Some(end) = state.finish(&j.check, ready, begin, ms) else {
+                        continue;
+                    };
+                    let choice = (end, h != LOCAL, begin, h, k);
+                    if best.is_none_or(|b| choice < b) {
+                        if let Some(previous) = best.replace(choice) {
+                            other = previous.0;
+                        }
+                    } else {
+                        other = other.min(end);
+                    }
+                }
+                let Some((end, _, start, host, slot)) = best else {
+                    continue;
+                };
+                // Prefer a long chain on ties. An unavailable alternative costs
+                // more than any delay, regardless of the first choice's cost.
+                let rank = match priority {
+                    Priority::CriticalPath => (0, 0),
+                    Priority::AlternativeCost if other == u64::MAX => (0, 0),
+                    Priority::AlternativeCost => (1, u64::MAX - (other - end)),
+                    Priority::Deadline | Priority::Pair(_) => {
+                        let due = state.budgets.get(&j.check).map_or(u64::MAX, |budget| {
+                            ready.saturating_add(
+                                u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
+                            )
+                        });
+                        (due, end)
+                    }
+                };
+                let key = (
+                    start,
+                    rank,
+                    std::cmp::Reverse(*tail),
+                    times.len(),
+                    j.check.as_str(),
+                    end,
+                    host,
+                    slot,
+                    i,
+                );
+                if next.is_none_or(|old| key < old) {
+                    next = Some(key);
+                }
+            }
+            let Some((start, _, _, _, _, end, host, slot, i)) = next else {
+                break;
+            };
+            let (job, _, _) = tasks.swap_remove(i);
+            finish.insert(&job.check, end);
+            slots.get_mut(host).unwrap()[slot] = end;
+            if let Some(key) = lane(job) {
+                lanes.insert(key, end);
+            }
+            steps.push(Step {
+                check: job.check.clone(),
+                target: host.into(),
+                start_ms: start,
+                finish_ms: end,
+            });
+        }
+        // Assigning a pinned job to a future slot can make a second task
+        // prefer an idle peer. Keep every immediate start in the first wave.
+        steps.sort_by_key(|step| step.start_ms);
+        steps
+    }
+
+    fn compare(&mut self, priority: Priority) {
+        let candidate = self.greedy(priority);
+        if candidate.len() == self.choices.len() && last_finish(&candidate) < self.bound {
+            self.bound = last_finish(&candidate);
+            self.best = candidate;
+        }
+    }
+
     // Starting a prerequisite early can start its child's admission clock
     // too soon. Compare later releases as well as the earliest start.
     fn later(&self, id: &str, start: u64) -> Vec<u64> {
@@ -181,7 +379,7 @@ impl Search<'_> {
         }
         self.remaining -= 1;
         if partial.len() == self.choices.len() {
-            let end = partial.iter().map(|s| s.finish_ms).max().unwrap_or(0);
+            let end = last_finish(partial);
             if end < self.bound {
                 self.best.clone_from(partial);
                 self.bound = end;
@@ -381,112 +579,54 @@ impl Batch {
                 tasks.push((j, times, tail));
             }
         }
-        let search =
-            (tasks.len() <= 8 && tasks.iter().all(|(_, times, _)| times.len() <= 4)).then(|| {
-                // Even serial placement fits within this horizon. Only a
-                // shorter child budget can justify delaying a prerequisite.
-                let active = state.running.values().map(|&(_, ms)| ms).max().unwrap_or(0);
-                let horizon = tasks.iter().fold(active, |end, (_, times, _)| {
-                    end.saturating_add(times.iter().map(|&(_, ms)| ms).max().unwrap_or(0))
-                });
-                let delayable = tasks
-                    .iter()
-                    .filter(|(job, _, _)| {
-                        state.budgets.get(&job.check).is_some_and(|&budget| {
-                            budget <= std::time::Duration::from_millis(horizon)
-                        })
-                    })
-                    .flat_map(|(job, _, _)| job.needs.iter().map(String::as_str))
-                    .collect();
-                Search {
-                    slots: slots.clone(),
-                    lanes: lanes.clone(),
-                    finish: finish.clone(),
-                    choices: tasks.clone(),
-                    state,
-                    delayable,
-                    remaining: 12_000,
-                    best: Vec::new(),
-                    bound: u64::MAX,
-                }
-            });
-        let mut steps = Vec::new();
-        while !tasks.is_empty() {
-            // Prefer ready work with a long dependency chain, then work with
-            // fewer eligible destinations. Break remaining ties by check name.
-            let mut next = None;
-            for (i, (j, times, tail)) in tasks.iter().enumerate() {
-                let Some(ready) = j.ready(&finish) else {
-                    continue;
-                };
-                let earliest =
-                    ready.max(lane(j).and_then(|key| lanes.get(key)).copied().unwrap_or(0));
-                let Some((end, _, start, host, slot)) = times
-                    .iter()
-                    .filter_map(|&(h, ms)| {
-                        let (k, &free) = slots[h].iter().enumerate().min_by_key(|(_, v)| **v)?;
-                        let begin = state
-                            .local
-                            .earliest(&steps, &j.check, h, earliest.max(free));
-                        Some((
-                            state.finish(&j.check, ready, begin, ms)?,
-                            h != LOCAL,
-                            begin,
-                            h,
-                            k,
-                        ))
-                    })
-                    .min()
-                else {
-                    continue;
-                };
-                let key = (
-                    start,
-                    std::cmp::Reverse(*tail),
-                    times.len(),
-                    j.check.as_str(),
-                    end,
-                    host,
-                    slot,
-                    i,
-                );
-                if next.is_none_or(|old| key < old) {
-                    next = Some(key);
-                }
-            }
-            let Some((start, _, _, _, end, host, slot, i)) = next else {
-                break;
-            };
-            let (job, _, _) = tasks.swap_remove(i);
-            finish.insert(&job.check, end);
-            slots.get_mut(host).unwrap()[slot] = end;
-            if let Some(key) = lane(job) {
-                lanes.insert(key, end);
-            }
-            steps.push(Step {
-                check: job.check.clone(),
-                target: host.into(),
-                start_ms: start,
-                finish_ms: end,
-            });
+        let mut search = Search {
+            slots,
+            lanes,
+            finish,
+            choices: tasks,
+            state,
+            delayable: Set::new(),
+            remaining: 12_000,
+            best: Vec::new(),
+            bound: u64::MAX,
+        };
+        // Preserve the critical path plan unless a complete alternative
+        // finishes sooner. A partial plan can still run independent checks.
+        search.best = search.greedy(Priority::CriticalPath);
+        let tasks = &search.choices;
+        if search.best.len() == tasks.len() {
+            search.bound = last_finish(&search.best);
         }
-        // Assigning a pinned job to a future slot can make a second task
-        // prefer an idle peer. Keep every immediate start in the first wave.
-        steps.sort_by_key(|step| step.start_ms);
-        if let Some(mut search) = search
-            && search.choices.len() >= 2
-        {
-            // A greedy order can strand a ready job past its deadline.
-            // Preserve that fallback until a complete assignment is found.
-            if steps.len() == search.choices.len() {
-                search.bound = steps.iter().map(|s| s.finish_ms).max().unwrap();
-            }
-            search.best = steps;
+        if tasks.len() >= 2 && tasks.iter().any(|(_, times, _)| times.len() > 1) {
+            search.compare(Priority::AlternativeCost);
+        }
+        if search.best.len() < search.choices.len() {
+            search.compare(Priority::Deadline);
+        }
+        if let Some(mask) = search.pair_mask() {
+            search.compare(Priority::Pair(mask));
+        }
+        let tasks = &search.choices;
+        if (2..=8).contains(&tasks.len()) && tasks.iter().all(|(_, times, _)| times.len() <= 4) {
+            // Even serial placement fits within this horizon. Only a
+            // shorter child budget can justify delaying a prerequisite.
+            let active = state.running.values().map(|&(_, ms)| ms).max().unwrap_or(0);
+            let horizon = tasks.iter().fold(active, |end, (_, times, _)| {
+                end.saturating_add(times.iter().map(|&(_, ms)| ms).max().unwrap_or(0))
+            });
+            search.delayable = tasks
+                .iter()
+                .filter(|(job, _, _)| {
+                    state
+                        .budgets
+                        .get(&job.check)
+                        .is_some_and(|&budget| budget <= std::time::Duration::from_millis(horizon))
+                })
+                .flat_map(|(job, _, _)| job.needs.iter().map(String::as_str))
+                .collect();
             search.improve(&mut Vec::new());
-            Ok(search.best)
-        } else {
-            Ok(steps)
         }
+        Ok(search.best)
     }
 }
 
@@ -502,6 +642,92 @@ mod tests {
             {"check":"sign","needs":["test","small"]}
         ]}))
         .unwrap()
+    }
+
+    // Compare the planner with every legal assignment of ten checks. Worker
+    // time includes the end of an earlier reservation only if we use it.
+    #[test]
+    fn two_slots_match_enumeration_with_delays_and_pinned_checks() {
+        for seed in 0..32_u64 {
+            let mut state = Snapshot::default();
+            let mut batch = fixture();
+            batch.jobs.clear();
+            let delay = seed * 7;
+            batch.jobs.push(Task {
+                check: "busy".into(),
+                needs: vec![],
+                cases: vec![],
+                on: Map::from([("peer".into(), 10)]),
+            });
+            state.running.insert("busy".into(), ("peer".into(), delay));
+            for i in 0..10 {
+                let name = format!("check{i}");
+                let mut on = Map::from([(LOCAL.to_owned(), (seed * 13 + i * 7) % 41 + 1)]);
+                if i > 0 {
+                    on.insert("peer".into(), (seed * 5 + i * 17) % 43 + 1);
+                }
+                batch.jobs.push(Task {
+                    check: name,
+                    needs: vec![],
+                    cases: vec![],
+                    on,
+                });
+            }
+            state.blocked.insert(("check1".into(), "peer".into()));
+            state.estimates.insert(("check2".into(), "peer".into()), 2);
+            batch.validate().unwrap();
+            let jobs = &batch.jobs[1..];
+            let optimum = (0..1_usize << jobs.len())
+                .filter_map(|mask| {
+                    let mut local = 0;
+                    let mut other = 0;
+                    for (i, job) in jobs.iter().enumerate() {
+                        if mask & (1 << i) == 0 {
+                            local += job.on[LOCAL];
+                        } else if delay == 0 || i < 2 {
+                            return None;
+                        } else {
+                            other += if i == 2 { 2 } else { job.on["peer"] };
+                        }
+                    }
+                    Some(local.max(if other == 0 { 0 } else { other + delay }))
+                })
+                .min()
+                .unwrap();
+            let plan = batch.plan(&state).unwrap();
+            assert_eq!(last_finish(&plan), optimum, "seed {seed}");
+            let mut names = Set::new();
+            let mut next = Map::from([(LOCAL, 0), ("peer", Snapshot::release(delay))]);
+            for step in &plan {
+                assert!(names.insert(step.check.as_str()));
+                let job = jobs.iter().find(|j| j.check == step.check).unwrap();
+                let key = (step.check.clone(), step.target.clone());
+                assert!(!state.blocked.contains(&key));
+                let cost = job.on[&step.target];
+                assert_eq!(step.duration(), *state.estimates.get(&key).unwrap_or(&cost));
+                let free = next.get_mut(step.target.as_str()).unwrap();
+                assert!(step.start_ms >= *free);
+                *free = step.finish_ms;
+            }
+            assert_eq!(names.len(), jobs.len());
+        }
+    }
+
+    #[test]
+    fn a_pair_handles_the_last_bit_and_unavailable_slots() {
+        let right = [None, Some(1)];
+        let both = [Some(1), Some(1)];
+        assert_eq!(
+            split_pair([0; 2], [right; 64].into_iter(), 65),
+            Some(u64::MAX)
+        );
+        assert_eq!(split_pair([0; 2], [right; 65].into_iter(), 100), None);
+        assert_eq!(split_pair([0; 2], [right; 64].into_iter(), 64), None);
+        assert_eq!(
+            split_pair([0, u64::MAX], [both; 64].into_iter(), 65),
+            Some(0)
+        );
+        assert_eq!(split_pair([0, u64::MAX], [right].into_iter(), 65), None);
     }
 
     #[test]
