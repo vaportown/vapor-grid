@@ -612,6 +612,176 @@ class Dispatch(unittest.TestCase):
                 dispatch(GRID, self.work, 8, [worker])
         self.assertEqual(samples, [83] * 8)
 
+    def test_prepare_only_workers_with_a_share(self):
+        for on_demand in (False, True):
+            with self.subTest(on_demand=on_demand):
+                opened = []
+
+                def connect(serve):
+                    opened.append("remote")
+                    serve(self.report)
+
+                workers = [Worker(lambda serve: serve(self.report)), Worker(connect, ready_ms=60_000)]
+                plan = Schedule(GRID, self.work, 8, workers)
+                result = plan.run(on_demand=on_demand)
+                self.assertEqual(opened, [] if on_demand else ["remote"])
+                self.assertEqual(result["receipts"], [self.report(k) for k in sorted(self.parts)])
+
+    def test_unused_worker_can_join_after_a_decline_or_retirement(self):
+        for decline in (True, False):
+            with self.subTest(decline=decline):
+                opened, ran = [], []
+
+                def first(serve):
+                    opened.append("first")
+                    if decline:
+                        raise Unavailable()
+                    serve(lambda k: ran.append(k) or self.report(k))
+
+                def second(serve):
+                    self.assertEqual(opened, ["first"])
+                    self.assertEqual(len(ran), int(not decline))
+                    opened.append("second")
+                    serve(lambda k: ran.append(k) or self.report(k))
+
+                workers = [Worker(first, available=lambda: False), Worker(second, ready_ms=60_000)]
+                result = dispatch(GRID, self.work, 8, workers, on_demand=True)
+                self.assertEqual(opened, ["first", "second"])
+                self.assertCountEqual(ran, self.parts)
+                self.assertEqual(len(result["receipts"]), 8)
+
+    def test_on_demand_opens_the_only_compatible_worker(self):
+        def worker(allowed):
+            times = {c["id"]: 100 if c["id"] in allowed else None for c in self.work["cases"]}
+
+            def execute(k):
+                self.assertTrue(allowed.issuperset(self.parts[k]["cases"]))
+                return self.report(k)
+
+            return Worker(lambda serve: serve(execute), ready_ms=60_000, case_ms=times)
+
+        first = set(self.parts[1]["cases"])
+        others = {c["id"] for c in self.work["cases"]} - first
+        unused = Worker(
+            lambda _: self.fail("unexpected start"),
+            case_ms={k: None for k in first | others},
+        )
+        workers = [worker(first), worker(others), unused]
+        result = dispatch(GRID, self.work, 8, workers, on_demand=True)
+        self.assertEqual(len(result["receipts"]), 8)
+
+    def test_reconsider_a_delayed_start_when_a_result_is_overdue(self):
+        started, late = threading.Event(), threading.Event()
+        taken = []
+
+        def busy(k):
+            taken.append(k)
+            started.set()
+            self.assertTrue(late.wait(10), "no second connection after a missed estimate")
+            return self.report(k)
+
+        def fallback(serve):
+            self.assertTrue(started.wait(10))
+            late.set()
+            serve(lambda k: taken.append(k) or self.report(k))
+
+        costs = {c["id"]: 5 for c in self.work["cases"]}
+        workers = [Worker(lambda serve: serve(busy), case_ms=costs), Worker(fallback, ready_ms=100)]
+        dispatch(GRID, self.work, 8, workers, on_demand=True)
+        self.assertCountEqual(taken, self.parts)
+
+    def test_immediate_connection_can_miss_its_deadline_in_the_same_tick(self):
+        work = dict(self.work, cases=[{"id": "only", "ms": 10}])
+        part, = grid_json(GRID, ["matrix", "2"], work)["include"]
+        self.parts = {1: part}
+        opened = threading.Event()
+        taken = []
+
+        def slow(serve):
+            self.assertTrue(opened.wait(3), "the controller never requested the backup")
+            serve(lambda _: self.fail("shard already assigned"))
+
+        def backup(serve):
+            def execute(k):
+                taken.append(k)
+                opened.set()
+                return self.report(k)
+
+            serve(execute)
+
+        workers = [Worker(slow), Worker(backup, case_ms={"only": 200})]
+        # The initial decision and both connection requests share a clock tick.
+        with patch("dispatch.time.monotonic_ns", return_value=0):
+            dispatch(GRID, work, 2, workers, on_demand=True)
+        self.assertEqual(taken, [1])
+
+    def test_a_small_overrun_does_not_pay_for_an_unused_connection(self):
+        plan = Schedule(GRID, self.work, 8, [
+            Worker(None), Worker(None), Worker(None, ready_ms=5_000)
+        ])
+        plan.arriving.clear()
+        plan.idle.update([0, 1])
+        plan.unopened.add(2)
+        self.assertEqual(len(assign(plan, 0)), 2)
+        self.assertEqual(plan.propose(201), [])
+        self.assertEqual(plan.next_change(201), 5_200)
+        # Without a new result Grid would propose opening the last slot.
+        self.assertEqual([slot for slot, _ in plan.propose(5_200)], [2])
+        # If a result arrives first, use the idle slot immediately.
+        plan.finish(0, self.report(plan.running[0][0]), 202)
+        self.assertEqual([slot for slot, _ in plan.propose(202)], [0])
+
+    def test_a_late_connection_keeps_its_full_preparation_time(self):
+        plan = Schedule(GRID, self.work, 8, [Worker(None), Worker(None, ready_ms=2_000)])
+        plan.arriving.clear()
+        plan.idle.add(0)
+        plan.unopened.add(1)
+        self.assertEqual([slot for slot, _ in plan.propose(30_000)], [0])
+        plan.idle.remove(0)
+        self.assertEqual([slot for slot, _ in plan.propose(31_000)], [1])
+        plan.prepare(1, 31_000)
+        self.assertEqual(list(plan.expected(31_001)), [(1, 33_000)])
+        self.assertEqual(len(plan.pending), 8)
+
+    def test_no_fallback_after_an_uncertain_launch(self):
+        started = []
+
+        def lost(k):
+            started.append(k)
+            raise EOFError("lost reply")
+
+        workers = [
+            Worker(lambda serve: serve(lost)),
+            Worker(lambda _: self.fail("replayed an uncertain launch"), ready_ms=60_000),
+        ]
+        with self.assertRaisesRegex(EOFError, "lost reply"):
+            dispatch(GRID, self.work, 8, workers, on_demand=True)
+        self.assertEqual(len(started), 1)
+
+    def test_a_queued_connection_stops_on_failure(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        opened = []
+
+        def fail(serve):
+            opened.append("first")
+            raise EOFError("lost connection")
+
+        def delayed(serve):
+            opened.append("second")
+            serve(self.report)
+
+        # The second connection cannot begin until the first task exits.
+        with patch("dispatch.ThreadPoolExecutor", return_value=ThreadPoolExecutor(max_workers=1)):
+            with self.assertRaisesRegex(EOFError, "lost connection"):
+                dispatch(GRID, self.work, 8, [Worker(fail), Worker(delayed)], on_demand=True)
+        self.assertEqual(opened, ["first"])
+
+    def test_on_demand_requires_a_boolean_before_any_connection(self):
+        workers = [Worker(lambda _: self.fail("unexpected connection"))]
+        with self.assertRaisesRegex(ValueError, "on_demand"):
+            dispatch(GRID, self.work, 8, workers, on_demand=1)
+
     def test_release_a_slot_while_other_platforms_have_pending_work(self):
         # A connection on the other platform needs the same reservation.
         # Only one of the two can hold it at a time.
