@@ -196,7 +196,7 @@ To connect other computers, supply a trusted `Worker` adapter for each slot in P
 
 By default, a worker can run every case. To restrict it, set `case_ms` on that worker to a Python dictionary with an entry for every case. For example, `{"desktop": None, "linux": 9000, "codec": 1000}` lets a Linux worker take the last two tests at the stated times in milliseconds. A shard containing `desktop` needs a different worker. The adapter must enforce the same restrictions.
 
-If a shard combines tests that no one worker can run together, dispatch stops before connecting. For up to 64 cases, you can request one shard per case. To split 96 cases into eight shards, group cases by the workers that can run them. In Python, prepare a schedule before connecting your adapters.
+If a shard combines tests that no one worker can run together, dispatch stops before connecting. For up to 64 cases, you can request one shard per case. For a larger inventory such as 96 cases, group cases by the workers that can run them. This Python example starts with eight shards and allows up to 16. Prepare the schedule before connecting your adapters.
 
 ```python
 from examples.dispatch import Schedule, Worker, grid_json
