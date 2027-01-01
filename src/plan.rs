@@ -69,7 +69,7 @@ pub struct Snapshot {
     pub blocked: Set<(String, String)>,
     pub lanes: Map<String, String>,
     pub estimates: Map<(String, String), u64>,
-    pub workflow_ms: Option<u64>,
+    pub workflows: Vec<u64>,
     pub local: LocalCapacity,
 }
 

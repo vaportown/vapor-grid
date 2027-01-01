@@ -101,17 +101,27 @@ fn recent(recipe: &str) -> Result<impl Iterator<Item = Sample>> {
     }))
 }
 
+pub const MIN_SAMPLES: usize = 3;
+pub const MAX_SAMPLES: usize = 9;
+
 fn median(mut times: Vec<u64>) -> Option<u64> {
-    if times.len() < 3 {
+    if times.len() < MIN_SAMPLES {
         return None;
     }
     times.sort_unstable();
     Some(times[times.len() / 2])
 }
 
+/// A run that is still active cannot have one of the shorter durations.
+/// Without enough comparable observations keep the ordinary estimate.
+pub fn workflow_ms(times: &[u64], age_ms: u64) -> Option<u64> {
+    let longer = times.iter().copied().filter(|ms| *ms > age_ms);
+    median(longer.collect()).or_else(|| median(times.to_vec()))
+}
+
 pub struct Estimates {
     pub checks: BTreeMap<(String, String), u64>,
-    pub workflow_ms: Option<u64>,
+    pub workflows: Vec<u64>,
 }
 
 pub fn estimates(recipe: &str) -> Result<Estimates> {
@@ -122,7 +132,7 @@ pub fn estimates(recipe: &str) -> Result<Estimates> {
         // An attempt can cover several jobs. Count its full duration once,
         // independent of how long this client waited for it.
         if let Some(ids) = row.actions {
-            if workflows.len() < 9
+            if workflows.len() < MAX_SAMPLES
                 && let Some(ms) = row
                     .workflow_ms
                     .filter(|ms| (1..=crate::plan::DAY_MS).contains(ms))
@@ -133,7 +143,7 @@ pub fn estimates(recipe: &str) -> Result<Estimates> {
             continue;
         }
         let seen = groups.entry((row.check, row.target)).or_default();
-        if seen.len() < 9 {
+        if seen.len() < MAX_SAMPLES {
             seen.push(row.elapsed_ms.max(1));
         }
     }
@@ -141,10 +151,7 @@ pub fn estimates(recipe: &str) -> Result<Estimates> {
         .into_iter()
         .filter_map(|(key, times)| median(times).map(|ms| (key, ms)))
         .collect();
-    Ok(Estimates {
-        checks,
-        workflow_ms: median(workflows),
-    })
+    Ok(Estimates { checks, workflows })
 }
 
 #[derive(Serialize, Deserialize)]

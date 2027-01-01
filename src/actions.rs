@@ -1,5 +1,5 @@
 //! Observe one GitHub Actions push attempt without scheduling work.
-use crate::{config, peer, queue};
+use crate::{config, history, peer, queue};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -353,6 +353,35 @@ fn verify_jobs(
     bail!("too many jobs")
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WorkflowTime {
+    Estimate(u64),
+    Samples(Vec<u64>),
+}
+
+impl WorkflowTime {
+    fn valid(&self) -> bool {
+        let range = 1..=crate::plan::DAY_MS;
+        match self {
+            Self::Estimate(ms) => range.contains(ms),
+            Self::Samples(times) => {
+                (history::MIN_SAMPLES..=history::MAX_SAMPLES).contains(&times.len())
+                    && times.iter().all(|ms| range.contains(ms))
+            }
+        }
+    }
+
+    pub fn forecast(&self, learned: &[u64], age_ms: u64) -> Option<u64> {
+        // Keep the configured inputs separate. They can include attempts
+        // that this checkout later observes and must never count twice.
+        history::workflow_ms(learned, age_ms).or_else(|| match self {
+            Self::Estimate(ms) => Some(*ms),
+            Self::Samples(times) => history::workflow_ms(times, age_ms),
+        })
+    }
+}
+
 /// A person can declare independent checks equivalent to named CI jobs.
 /// A batch only joins work that is already in progress at discovery time.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -362,7 +391,7 @@ pub struct Policy {
     pub workflow: String,
     pub checks: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workflow_ms: Option<u64>,
+    pub workflow_ms: Option<WorkflowTime>,
 }
 
 pub struct Watch {
@@ -419,9 +448,8 @@ impl Policy {
     pub fn validate(&self, jobs: &[crate::plan::Task]) -> Result<()> {
         request(&self.args(1, 1))?;
         ensure!(
-            self.workflow_ms
-                .is_none_or(|ms| (1..=crate::plan::DAY_MS).contains(&ms)),
-            "set workflow_ms between 1 and 86400000"
+            self.workflow_ms.as_ref().is_none_or(WorkflowTime::valid),
+            "set workflow_ms to a duration or a list of 3 to 9 durations, each from 1 to 86400000 ms"
         );
         ensure!(
             !self.checks.is_empty(),
@@ -593,6 +621,29 @@ pub fn run(args: &[String]) -> Result<i32> {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn forecast_uses_only_comparable_attempts_when_at_least_three_remain() {
+        let hint = WorkflowTime::Samples(vec![110, 20, 120, 80, 30, 100, 40]);
+        assert!(hint.valid());
+        assert_eq!(hint.forecast(&[], 0), Some(80));
+        assert_eq!(hint.forecast(&[], 40), Some(110));
+        assert_eq!(hint.forecast(&[], 80), Some(110));
+        // Two longer attempts cannot establish a new median. Passing the
+        // full estimate back lets the planner apply its overdue rule.
+        assert_eq!(hint.forecast(&[], 100), Some(80));
+        assert_eq!(hint.forecast(&[], u64::MAX), Some(80));
+
+        let scalar = WorkflowTime::Estimate(51);
+        assert_eq!(scalar.forecast(&[1000, 1500], 40), Some(51));
+        assert_eq!(hint.forecast(&[1000, 1500], 40), Some(110));
+        for source in [scalar, hint] {
+            let observed = [160, 20, 90, 50, 80];
+            assert_eq!(source.forecast(&observed, 0), Some(80));
+            assert_eq!(source.forecast(&observed, 50), Some(90));
+            assert_eq!(source.forecast(&observed, 80), Some(80));
+        }
+    }
 
     #[test]
     fn elapsed_time_uses_the_attempt_start_and_drops_bad_intervals() {
