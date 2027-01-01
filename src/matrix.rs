@@ -299,11 +299,20 @@ fn verify(reports: Reports, count: usize) -> Result<usize> {
     Ok(total)
 }
 
-fn read() -> Result<Vec<u8>> {
+const MIB: usize = 1024 * 1024;
+const INVENTORY_LIMIT: usize = 2 * MIB;
+// A report includes the inventory, up to 4,096 test IDs and statuses,
+// and up to 256 copies of the revision and plan digest.
+const REPORT_LIMIT: usize = 4 * MIB;
+
+fn read(limit: usize) -> Result<Vec<u8>> {
     let mut input = Vec::new();
-    const MAX: u64 = 2 * 1024 * 1024;
-    io::stdin().take(MAX + 1).read_to_end(&mut input)?;
-    ensure!(input.len() as u64 <= MAX, "matrix input exceeds 2 MiB");
+    io::stdin().take(limit as u64 + 1).read_to_end(&mut input)?;
+    ensure!(
+        input.len() <= limit,
+        "matrix input exceeds {} MiB",
+        limit / MIB
+    );
     Ok(input)
 }
 
@@ -317,7 +326,10 @@ pub fn shard(args: &[String]) -> Result<i32> {
         sep == "--" && !command.is_empty(),
         "use -- COMMAND [ARG...]"
     );
-    let parts = partition(serde_json::from_slice(&read()?)?, count.parse()?)?;
+    let parts = partition(
+        serde_json::from_slice(&read(INVENTORY_LIMIT)?)?,
+        count.parse()?,
+    )?;
     let number: usize = index.parse()?;
     let part = parts
         .into_iter()
@@ -366,12 +378,19 @@ pub fn shard(args: &[String]) -> Result<i32> {
 
 pub fn run(count: &str, check: bool) -> Result<i32> {
     let n = count.parse::<usize>()?;
-    let input = read()?;
     if check {
-        let total = verify(serde_json::from_slice(&input)?, n)?;
+        let input = read(REPORT_LIMIT)?;
+        let reports: Reports = serde_json::from_slice(&input)?;
+        if input.len() > INVENTORY_LIMIT {
+            ensure!(
+                serde_json::to_vec(&reports.work)?.len() <= INVENTORY_LIMIT,
+                "inventory exceeds 2 MiB"
+            );
+        }
+        let total = verify(reports, n)?;
         println!("All {total} cases passed once.");
     } else {
-        let parts = partition(serde_json::from_slice(&input)?, n)?;
+        let parts = partition(serde_json::from_slice(&read(INVENTORY_LIMIT)?)?, n)?;
         let matrix = serde_json::to_string(&serde_json::json!({"include":parts}))?;
         ensure!(
             matrix.len() <= 480 * 1024,

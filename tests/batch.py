@@ -397,6 +397,34 @@ class Batch(unittest.TestCase):
                      f"open({str(self.marker)!r}, 'w').close()", data=bad, code=2)
             self.assertFalse(self.marker.exists())
 
+    def test_verification_has_room_for_receipts_near_the_inventory_limit(self):
+        def compact(data):
+            return json.dumps(data, separators=(",", ":"))
+
+        work = dict(
+            revision=self.git("rev-parse", "HEAD").decode(),
+            workers=[dict(ready_ms=0, time_percent=100)] * 256,
+            cases=[dict(id=f"t{i:04}", ms=[1] * 256) for i in range(3800)],
+        )
+        raw = compact(work)
+        limit = 2 * 1024 * 1024
+        self.assertLess(len(raw), limit)
+        parts = json.loads(self.cli("matrix", "256", data=raw)[0])["include"]
+        receipts = [
+            dict(shard=p["shard"], revision=p["revision"], plan=p["plan"],
+                 cases=[dict(id=name, status="passed") for name in p["cases"]])
+            for p in parts
+        ]
+        report = compact(dict(work=work, receipts=receipts))
+        self.assertGreater(len(report), limit)
+        self.assertIn("All 3800 cases passed once.", self.cli("verify", "256", data=report)[0])
+        self.cli("verify", "256", data=report.ljust(2 * limit + 1), code=2)
+        self.cli("matrix", "256", data=raw.ljust(limit + 1), code=2)
+        # A larger combined input must leave the inventory limit intact.
+        work["cases"].extend(dict(id=f"t{i:04}", ms=[1] * 256) for i in range(3800, 4000))
+        _, err = self.cli("verify", "256", data=compact(dict(work=work, receipts=receipts)), code=2)
+        self.assertIn("inventory exceeds 2 MiB", err)
+
     def test_ready_work_precedes_a_later_reservation_in_the_preview(self):
         for check in ("hold", "pinned", "flex"):
             self.check(check)

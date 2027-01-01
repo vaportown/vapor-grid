@@ -166,6 +166,8 @@ printf '%s\n' '{
 
 Assign position 1 to a desktop runner and position 2 to Linux in your workflow. The desktop runner takes `desktop` and `lint` for an estimated 14 seconds. Linux takes `linux` and `codec` for 15 seconds including startup. Only the single number for `lint` uses `time_percent`. Changing `linux` to `[null,null]` makes Grid reject the inventory before starting any test.
 
+Keep the inventory within 2 MiB. With Grid 2027.1.1+2 or later, `verify` accepts up to 4 MiB for the inventory and all receipts together. Use compact JSON for large inputs.
+
 Run only the positions listed in `include`, using each entry’s original `shard` number. Positions start at 1. A late worker can get no cases, leaving a gap in the numbers. Keep the original inventory, worker order, and requested count for `shard` and `verify`. Assign each position to a trusted runner in the workflow.
 
 Run each shard in a clean checkout. This example sends the first partition’s case names to a test driver as separate arguments.
