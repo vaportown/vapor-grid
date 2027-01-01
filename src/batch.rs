@@ -559,6 +559,34 @@ struct Finished {
     outcome: Outcome,
 }
 
+// Prepare the reader before a command can start. If the OS refuses a
+// thread, the coordinator can stop placing and drain the earlier workers.
+fn reader(
+    sender: mpsc::Sender<Finished>,
+    step: Step,
+    started: Instant,
+    cases: Vec<String>,
+) -> io::Result<mpsc::SyncSender<Result<Child>>> {
+    let (launch, request) = mpsc::sync_channel::<Result<Child>>(1);
+    thread::Builder::new().spawn(move || {
+        let Ok(child) = request.recv() else {
+            return;
+        };
+        let outcome = child
+            .and_then(|child| observe(child, &cases))
+            .unwrap_or_else(|err| {
+                eprintln!("vapor-grid: {} failed ({err:#})", step.check);
+                Outcome::Unknown
+            });
+        let _ = sender.send(Finished {
+            step,
+            started,
+            outcome,
+        });
+    })?;
+    Ok(launch)
+}
+
 fn elapsed(since: Instant) -> u64 {
     since.elapsed().as_millis() as u64
 }
@@ -766,29 +794,26 @@ fn coordinate(
                 let mut cmd = set.process(&step, attempt, budget, wait.is_zero())?;
                 let cases = jobs[&check].cases.clone();
                 let started = Instant::now();
-                state
-                    .running
-                    .insert(check.clone(), (step.target.clone(), duration));
-                in_flight.insert(check.clone(), (started, duration));
+                let target = step.target.clone();
+                let launch = match reader(tx.clone(), step, started, cases) {
+                    Ok(launch) => launch,
+                    Err(e) => {
+                        eprintln!("vapor-grid: cannot start the reader for {check} ({e})");
+                        result = 1;
+                        break;
+                    }
+                };
                 // On systems without pipe2, a concurrent spawn can inherit
                 // another worker's pipe before close-on-exec is set. Create
-                // each child here so siblings cannot delay its EOF. Drain
-                // and wait in parallel while the coordinator keeps placing.
+                // each child here so siblings cannot delay its EOF.
                 let child = cmd.spawn().context("cannot start Grid worker");
-                let sender = tx.clone();
-                thread::spawn(move || {
-                    let outcome = child
-                        .and_then(|child| observe(child, &cases))
-                        .unwrap_or_else(|err| {
-                            eprintln!("vapor-grid: {} failed ({err:#})", step.check);
-                            Outcome::Unknown
-                        });
-                    let _ = sender.send(Finished {
-                        step,
-                        started,
-                        outcome,
-                    });
-                });
+                if launch.send(child).is_err() {
+                    eprintln!("vapor-grid: lost the reader for {check}");
+                    result = 255;
+                    break;
+                }
+                state.running.insert(check.clone(), (target, duration));
+                in_flight.insert(check, (started, duration));
             }
         }
         if in_flight.is_empty() && result != 0 {
@@ -885,6 +910,37 @@ fn coordinate(
         );
     }
     Ok(result)
+}
+
+#[test]
+fn cancelled_launch_releases_the_reader_and_a_failed_spawn_reports_once() {
+    let prepare = || {
+        let (tx, rx) = mpsc::channel();
+        let step = Step {
+            check: "sample".into(),
+            target: LOCAL.into(),
+            start_ms: 0,
+            finish_ms: 1,
+        };
+        let launch = reader(tx, step, Instant::now(), Vec::new()).unwrap();
+        (launch, rx)
+    };
+    let (launch, result) = prepare();
+    drop(launch);
+    let disconnected = |rx: &mpsc::Receiver<Finished>| {
+        matches!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        )
+    };
+    assert!(disconnected(&result));
+
+    let (launch, result) = prepare();
+    launch.send(Err(anyhow::anyhow!("no worker"))).unwrap();
+    let report = result.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(report.step.check, "sample");
+    assert_eq!(report.outcome, Outcome::Unknown);
+    assert!(disconnected(&result));
 }
 
 #[test]
