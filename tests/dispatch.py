@@ -301,6 +301,99 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(declined, [True])
         self.assertEqual(result["receipts"], [self.report(i) for i in sorted(self.parts)])
 
+    def test_expand_only_for_a_faster_partition_within_the_cap(self):
+        work = dict(self.work, cases=[{"id": k, "ms": 100} for k in "abx"])
+        workers = [
+            Worker(lambda serve: serve(self.report), case_ms={"a": 5, "b": 500, "x": 5}),
+            Worker(lambda serve: serve(self.report), case_ms={"a": 500, "b": 5, "x": None}),
+        ]
+
+        def prepare(limit, slots=workers):
+            return Schedule(GRID, work, 2, slots, group_by_support=True, max_shards=limit)
+
+        fixed = Schedule(GRID, work, 2, workers, group_by_support=True)
+        self.assertEqual(fixed.count, 2)
+        self.assertEqual(max(min(row[k] for row in fixed.costs if k in row) for k in fixed.pending), 505)
+        self.assertEqual(prepare(2).work, fixed.work)
+        for limit, demand in ((3, False), (64, True)):
+            plan = prepare(limit)
+            self.assertEqual(plan.count, 3)
+            self.assertEqual(len(plan.work["workers"]), 3)
+            self.parts = plan.pending.copy()
+            self.assertEqual({tuple(part["cases"]): plan.eligible[k] for k, part in self.parts.items()},
+                             {("a",): {0, 1}, ("b",): {0, 1}, ("x",): {0}})
+            result = plan.run(on_demand=demand)
+            self.assertEqual(result["receipts"], [self.report(i) for i in sorted(self.parts)])
+            self.assertEqual(work["context"], result["work"]["context"])
+        self.assertNotIn("workers", work)
+
+        # Both the starting split and the optional worker matrix fit.
+        # Leave the starting count in place if the wider split alone is too large.
+        wider = prepare(3)
+        matrix = json.dumps({"include": list(wider.pending.values())}, separators=(",", ":")).encode()
+        inventory = json.dumps(wider.work, separators=(",", ":")).encode()
+        for name, length in (("MATRIX_LIMIT", len(matrix)), ("INVENTORY_LIMIT", len(inventory))):
+            with patch("dispatch." + name, length - 1):
+                plan = prepare(64)
+                self.assertEqual((plan.count, plan.work), (2, fixed.work))
+        with patch("dispatch.forecast", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                prepare(3)
+
+        # At 250 ms per shard the projected saving is 245 ms. Keep two.
+        costly = [Worker(None, overhead_ms=250, case_ms=w.case_ms) for w in workers]
+        self.assertEqual(prepare(3, costly).work, fixed.work)
+        self.assertEqual(prepare(64, [Worker(None)] * 2).count, 2)
+
+    def test_an_extra_split_must_cover_the_cost_of_reaching_a_required_worker(self):
+        # Only the first worker can take x. Its 40 ms overhead plus the
+        # allowance for a second start already exceeds the 45 ms baseline.
+        workers = [
+            Worker(None, overhead_ms=40, case_ms={"a": 5, "b": 5, "x": 5}),
+            Worker(None, case_ms={"a": 5, "b": 5, "x": None}),
+        ]
+        work = dict(self.work, cases=[{"id": k, "ms": 100} for k in "abx"])
+        with patch("dispatch.grid_json", wraps=grid_json) as run:
+            plan = Schedule(GRID, work, 2, workers, group_by_support=True, max_shards=8)
+        self.assertEqual(plan.count, 2)
+        # Starting matrix, its restricted groups, and the time to run them.
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(len(run.call_args.args[2]["cases"]), 2)
+
+    def test_more_positions_do_not_drop_a_backup_or_repeat_a_failed_assignment(self):
+        work = dict(self.work, cases=[{"id": k, "ms": 100} for k in "abx"])
+        received = []
+
+        def decline(serve):
+            raise Unavailable()
+
+        def execute(k):
+            received.append(k)
+            if len(received) == 2:
+                raise ConnectionError("lost receipt")
+            return self.report(k)
+
+        workers = [
+            Worker(lambda serve: serve(execute), case_ms={"a": 5, "b": 500, "x": 5}),
+            Worker(decline, case_ms={"a": 500, "b": 5, "x": None}),
+        ]
+        plan = Schedule(GRID, work, 2, workers, group_by_support=True, max_shards=4)
+        self.assertEqual(plan.count, 3)
+        self.parts = plan.pending.copy()
+        with self.assertRaisesRegex(ConnectionError, "lost receipt"):
+            plan.run()
+        self.assertEqual(len(set(received)), 2)
+        self.assertEqual(len(received), 2)
+        self.assertEqual(len(plan.pending), 1)
+
+    def test_a_shard_cap_requires_grouping_and_valid_bounds_before_planning(self):
+        with patch("dispatch.grid_json", side_effect=AssertionError("unexpected matrix")):
+            for limit in (0, 1, 65, 2.0, "3", True):
+                with self.assertRaisesRegex(ValueError, "max_shards"):
+                    Schedule(GRID, self.work, 2, [Worker(None)], group_by_support=True, max_shards=limit)
+            with self.assertRaisesRegex(ValueError, "max_shards"):
+                Schedule(GRID, self.work, 2, [Worker(None)], max_shards=8)
+
     def test_optional_worker_matrix_leaves_room_for_longer_elapsed_times(self):
         # The original matrix fits exactly. A worker-specific matrix with
         # the same names needs more digits for each estimated duration.
