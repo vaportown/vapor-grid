@@ -191,6 +191,8 @@ class Schedule:
         self.running = {}
         self.receipts = {}
         self.arriving = set()
+        self.unopened = set()
+        self.ready_at = [worker.ready_ms for worker in self.workers]
         self.idle = set()
         self.ratios = [[] for _ in self.workers]
         self.costs = []
@@ -212,8 +214,14 @@ class Schedule:
         """Return a copy of the inventory for shard and verify."""
         return json.loads(self._inventory, object_pairs_hook=unique_fields)
 
-    def run(self):
-        """Run this schedule once. Every adapter must use self.work for shard."""
+    def run(self, *, on_demand=False):
+        """Run once. Every adapter must use self.work for shard.
+
+        Set on_demand=True to prepare a worker only when the latest matrix
+        gives it work. Count ready_ms from the request for that connection.
+        Shards stay pending until a connected worker takes them.
+        """
+        require(type(on_demand) is bool, "expected on_demand to be a boolean")
         with self._lock:
             require(
                 not (self._used or self.idle or self.running or self.receipts)
@@ -221,6 +229,8 @@ class Schedule:
                 "schedule already used",
             )
             self._used = True
+            if on_demand:
+                self.unopened, self.arriving = self.arriving, set()
         return _run(self)
 
     def duration(self, slot, shard):
@@ -230,38 +240,73 @@ class Schedule:
         duration = math.ceil(self.costs[slot][shard] * scale)
         return min(DAY_MS, self.workers[slot].overhead_ms + duration)
 
-    def expected(self, now):
-        # After a missed estimate, wait for an actual ready or finish message
-        # before counting this slot again. Never take back a running shard.
+    def prepare(self, slot, now):
+        self.unopened.remove(slot)
+        self.arriving.add(slot)
+        self.ready_at[slot] = now + self.workers[slot].ready_ms
+
+    def deadlines(self):
         for slot in self.arriving:
-            ready = self.workers[slot].ready_ms
-            if ready > now:
-                yield slot, ready
+            yield slot, self.ready_at[slot]
         for slot, (_, start, duration) in self.running.items():
-            if start + duration > now:
-                yield slot, start + duration
+            yield slot, start + duration
+
+    def expected(self, now):
+        return ((slot, due) for slot, due in self.deadlines() if due > now)
+
+    def setup_time(self):
+        times = (
+            self.workers[i].ready_ms for i in self.unopened
+            if not self.pending.keys().isdisjoint(self.costs[i])
+        )
+        return min(times, default=0)
 
     def next_change(self, now):
-        if self.pending and self.idle:
-            return min((t for _, t in self.expected(now)), default=None)
-        return None
+        if not self.pending:
+            return None
+        setup = self.setup_time()
+        waits = [due for _, due in self.expected(now)] if self.idle else []
+        if self.unopened:
+            waits.extend(due + setup for _, due in self.deadlines() if due + setup > now)
+        return min(waits, default=None)
 
     def propose(self, now):
         if not self.pending:
             return []
-        active = self.idle | self.arriving | self.running.keys()
+        candidates = self.idle | self.unopened
+        active = candidates | self.arriving | self.running.keys()
         for k in self.pending:
             require(not self.eligible[k].isdisjoint(active), f"no available workers for shard {k}")
-        if all(self.eligible[k].isdisjoint(self.idle) for k in self.pending):
+        if all(self.eligible[k].isdisjoint(candidates) for k in self.pending):
             return []
         # The second matrix places whole shard numbers. Its estimates can
         # change after every completion without changing the plan to verify.
         available = dict.fromkeys(self.idle, now)
         available.update(self.expected(now))
+        for slot in self.unopened:
+            available[slot] = now + self.workers[slot].ready_ms
+        # A small overrun can make all running workers look unavailable.
+        # Before paying for a connection, see if it would get work even
+        # if the late slots returned immediately. Give them at most the
+        # shortest remaining setup time. Idle slots need no such wait.
+        setup = self.setup_time()
+        late = {i: now for i, due in self.deadlines() if due <= now < due + setup}
+        if late:
+            preview = self._assignments(now, active, candidates, available | late)
+            if not self.idle:
+                return preview
+            selected = {slot for slot, _ in preview}
+            for slot in self.unopened - selected:
+                del available[slot]
+        return self._assignments(now, active, candidates, available)
+
+    def _assignments(self, now, active, candidates, available):
         slots = sorted(available)
         # An overdue worker may be the only one that can run a shard. Wait
         # for its reply without holding up work that other slots can take.
         ready = [k for k in self.pending if not self.eligible[k].isdisjoint(available)]
+        if not ready:
+            return []
         request = {
             "revision": self.revision,
             "workers": [{"ready_ms": available[i] - now, "time_percent": 100} for i in slots],
@@ -277,7 +322,7 @@ class Schedule:
         assignments = []
         for group in plan:
             slot = slots[group["shard"] - 1]
-            if slot not in self.idle:
+            if slot not in candidates:
                 continue
 
             def priority(k):
@@ -327,9 +372,9 @@ class Schedule:
         self.idle.add(slot)
 
 
-def dispatch(grid, work, count, workers):
+def dispatch(grid, work, count, workers, *, on_demand=False):
     """Run each shard once. Raise on any uncertain launch, result, or cleanup."""
-    return Schedule(grid, work, count, workers).run()
+    return Schedule(grid, work, count, workers).run(on_demand=on_demand)
 
 
 def _run(schedule):
@@ -344,6 +389,8 @@ def _run(schedule):
         return (time.monotonic_ns() - started) // 1_000_000
 
     def worker(i):
+        if cancelled.is_set():
+            return
         connected = False
         stopped = False
 
@@ -401,7 +448,13 @@ def _run(schedule):
                 except Empty:
                     if not cancelled.is_set():
                         for slot, shard in proposed:
-                            inboxes[slot].put(schedule.start(slot, shard, elapsed()))
+                            if slot in schedule.unopened:
+                                # A proposal can justify a connection. Only
+                                # the ready event makes a shard assignable.
+                                schedule.prepare(slot, elapsed())
+                                tasks.append(executor.submit(worker, slot))
+                            else:
+                                inboxes[slot].put(schedule.start(slot, shard, elapsed()))
                         require(schedule.running or schedule.arriving, "no available workers")
                         # Pending shards only leave the set. A running shard
                         # never moves, even if its worker loses the reply.
