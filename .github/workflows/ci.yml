@@ -114,6 +114,9 @@ jobs:
           cargo build --locked --release --target "$TARGET"
           echo "Native checks and build finished after $SECONDS s."
           if [[ -n "$admission" ]]; then
+            # The package tests use isolated queues. Start them as soon as
+            # the executable is built, even when live admission takes longer.
+            bash tests/packaged.sh "${{ matrix.suffix }}"
             trap - EXIT
             wait "$admission"
             echo "passed=true" >> "$GITHUB_OUTPUT"
@@ -130,24 +133,8 @@ jobs:
           if [ "$SHARD" = 1 ]; then echo "inventory=$cases" >> "$GITHUB_OUTPUT"; fi
           echo "result_$SHARD=$receipt" >> "$GITHUB_OUTPUT"
       - name: Exercise the packaged executable
-        run: |
-          cp "target/$TARGET/release/vapor-grid${{ matrix.suffix }}" "$ASSET"
-          "./$ASSET" --version
-          # These suites share the executable and use separate checkouts and queues.
-          actions=
-          if [[ "$RUNNER_OS" != Windows ]]; then
-            (python -ISB tests/actions.py "$ASSET" && echo "Actions tests finished after $SECONDS s.") &
-            actions=$!
-          fi
-          failed=0
-          python -ISB tests/native.py "$ASSET" || failed=1
-          python -ISB tests/batch.py "$ASSET" || failed=1
-          python -ISB tests/dispatch.py "$ASSET" || failed=1
-          echo "Native, batch, and dispatch tests finished after $SECONDS s."
-          if [[ -n "$actions" ]]; then
-            wait "$actions" || failed=1
-          fi
-          exit "$failed"
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: bash tests/packaged.sh "${{ matrix.suffix }}"
       - name: Test the Windows installer
         if: runner.os == 'Windows'
         shell: pwsh
