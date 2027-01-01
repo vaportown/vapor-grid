@@ -75,11 +75,20 @@ class Batch(unittest.TestCase):
         return self.result(self.start(*args, **env), code, data)
 
     def check(self, name, body="", **extra):
-        script = (
-            "import sys,time,os;from pathlib import Path;"
-            f"root=Path({str(self.home)!r});"
-            f"p=root/'runs';f=p.open('a');print({name!r},file=f);f.close();" + body
-        )
+        # Two Windows appends can write at the same offset. Lock only the
+        # marker update so check bodies can wait for one another.
+        script = f"""
+import os, sys, time
+from pathlib import Path
+sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})
+import native
+root = Path({str(self.home)!r})
+p = root / "runs"
+with (root / "runs.lock").open("a") as guard:
+    native.lock(guard.fileno())
+    with p.open("a") as f:
+        print({name!r}, file=f)
+""" + body
         self.checks[name] = dict(
             cwd=str(self.repo),
             command=[sys.executable, "-ISB", "-c", script],
