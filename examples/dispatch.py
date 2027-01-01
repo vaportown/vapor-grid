@@ -172,7 +172,10 @@ class Schedule:
                 others = [
                     self.duration(i, k) for i in slots if i != slot and i in self.eligible[k]
                 ]
-                return not others, min(others, default=own) - own, own, -k
+                # A late slot has no forecast, but it can take shared work
+                # when it arrives. Finish this slot's exclusive work first.
+                exclusive = self.eligible[k].intersection(active) == {slot}
+                return exclusive, min(others, default=own) - own, own, -k
 
             # Offer one shard per free worker. Leave the rest available.
             k = max(map(int, group["cases"]), key=priority)

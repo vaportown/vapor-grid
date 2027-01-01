@@ -167,6 +167,36 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(assign(plan, 5000), [])
         self.assertEqual(len(plan.pending), 6)
 
+    def test_only_eligible_worker_runs_its_exclusive_case_before_retiring(self):
+        work = dict(self.work, cases=[{"id": "shared", "ms": 1000}, {"id": "mac", "ms": 10}])
+        parts = grid_json(GRID, ["matrix", "2"], work)["include"]
+        self.parts = {p["shard"]: p for p in parts}
+        started = threading.Event()
+        taken = []
+
+        def first(k):
+            taken.append(("first", self.parts[k]["cases"]))
+            started.set()
+            return self.report(k)
+
+        def second(k):
+            taken.append(("second", self.parts[k]["cases"]))
+            return self.report(k)
+
+        def join(serve):
+            self.assertTrue(started.wait(10))
+            serve(second)
+
+        # The second slot is late, so it has no current timing estimate.
+        # It can take shared work once it connects.
+        workers = [
+            Worker(lambda serve: serve(first), available=lambda: False),
+            Worker(join, case_ms={"shared": 1000, "mac": None}),
+        ]
+        result = dispatch(GRID, work, 2, workers)
+        self.assertEqual(taken, [("first", ["mac"]), ("second", ["shared"])])
+        self.assertEqual(len(result["receipts"]), 2)
+
     def test_losing_the_only_eligible_worker_does_not_relax_constraints(self):
         shared = set(self.parts[1]["cases"])
         for decline in (False, True):
