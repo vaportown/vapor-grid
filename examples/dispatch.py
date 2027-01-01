@@ -33,6 +33,8 @@ class Worker:
     execute(k) runs Grid shard k against the schedule's inventory and returns
     its parsed receipt. Use plan.work for a grouped schedule. Set timeouts on
     your transport. After each result, available() can release the slot.
+    Once no unassigned shard fits, serve returns so the adapter can release
+    its resources while other workers finish. Cleanup must succeed.
 
     By default a worker accepts every case at its inventory duration.
     Supply case_ms to give a duration in milliseconds for each case or
@@ -401,6 +403,12 @@ def _run(schedule):
                         for slot, shard in proposed:
                             inboxes[slot].put(schedule.start(slot, shard, elapsed()))
                         require(schedule.running or schedule.arriving, "no available workers")
+                        # Pending shards only leave the set. A running shard
+                        # never moves, even if its worker loses the reply.
+                        for slot in schedule.idle.copy():
+                            if schedule.pending.keys().isdisjoint(schedule.costs[slot]):
+                                schedule.idle.remove(slot)
+                                inboxes[slot].put(None)
                     deadline = schedule.next_change(now)
                     timeout = None if deadline is None else max(0, deadline - elapsed()) / 1000
                     try:
