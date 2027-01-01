@@ -13,7 +13,7 @@ import math
 from queue import Empty, Queue
 import subprocess
 import sys
-from threading import Event
+from threading import Event, Lock
 import time
 
 DAY_MS = 86_400_000
@@ -29,9 +29,9 @@ class Unavailable(Exception):
 class Worker:
     """Call serve(execute) once when ready. Return only after cleanup.
 
-    execute(k) runs Grid shard k against the original inventory and returns
-    its parsed receipt. Set timeouts on your transport. After each result,
-    available() can return False to release the slot.
+    execute(k) runs Grid shard k against the schedule's inventory and returns
+    its parsed receipt. Use plan.work for a grouped schedule. Set timeouts on
+    your transport. After each result, available() can release the slot.
 
     By default a worker accepts every case at its inventory duration.
     Supply case_ms to give a duration in milliseconds for each case or
@@ -64,29 +64,67 @@ def require(ok, message):
         raise ValueError(message)
 
 
+def grouped_inventory(grid, work, count, workers, base, costs):
+    """Keep cases with the same eligible workers together when positions permit."""
+    by_support = {}
+    for name in sorted(base):
+        slots = tuple(i for i, times in enumerate(costs) if times[name] is not None)
+        require(slots, f"no worker can run case {name}")
+        by_support.setdefault(slots, []).append(name)
+    if len(by_support) == 1:
+        return work
+    groups = list(by_support.values())
+    if len(groups) > count:
+        # One provisional position per worker guarantees a common destination
+        # for every group. The live scheduler can pick any eligible worker.
+        provisional = dict(
+            work,
+            workers=[{"ready_ms": w.ready_ms, "time_percent": 100} for w in workers],
+            cases=[{"id": k, "ms": [row[k] for row in costs]} for k in base],
+        )
+        parts = grid_json(grid, ["matrix", str(len(workers))], provisional)["include"]
+        groups = [part["cases"] for part in parts]
+
+    # Give each group a position, then divide the heaviest remaining loads.
+    # Positions here are shard numbers. No connection has been opened.
+    weights = [sum(base[k] for k in group) for group in groups]
+    sizes = [1] * len(groups)
+    for _ in range(min(count, len(base)) - len(groups)):
+        options = (i for i, group in enumerate(groups) if sizes[i] < len(group))
+        sizes[max(options, key=lambda i: weights[i] / sizes[i])] += 1
+
+    # Use the native matrix format so shard and verify see the same grouping.
+    cases = []
+    first = 0
+    for group, size in zip(groups, sizes):
+        for k in group:
+            row = [None] * count
+            row[first:first + size] = [base[k]] * size
+            cases.append({"id": k, "ms": row})
+        first += size
+    return dict(work, cases=cases, workers=[{"ready_ms": 0, "time_percent": 100} for _ in range(count)])
+
+
 class Schedule:
     """One thread owns pending shards, assignments, and receipts."""
 
-    def __init__(self, grid, work, count, workers):
+    def __init__(self, grid, work, count, workers, *, group_by_support=False):
         require(
             type(count) is int and 1 <= len(workers) <= count <= 64,
             "choose 1 to 64 shards and no more slots than shards",
         )
         require("workers" not in work, "use an inventory without fixed worker positions")
+        require(type(group_by_support) is bool, "expected group_by_support to be a boolean")
         self.grid = grid
-        self.revision = work["revision"]
+        self.count = count
+        self.workers = tuple(workers)
+        self._lock = Lock()
+        self._used = False
+        # Validate the original inventory before deriving a new one.
         parts = grid_json(grid, ["matrix", str(count)], work)["include"]
-        self.pending = {p["shard"]: p for p in parts}
-        self.running = {}
-        self.receipts = {}
-        self.workers = workers
-        self.arriving = set()
-        self.idle = set()
-        self.ratios = [[] for _ in workers]
-        self.costs = []
-        self.eligible = {k: set() for k in self.pending}
         base = {case["id"]: case["ms"] for case in work["cases"]}
-        for slot, worker in enumerate(workers):
+        estimates = []
+        for worker in self.workers:
             costs = base if worker.case_ms is None else worker.case_ms
             require(
                 all(
@@ -99,6 +137,24 @@ class Schedule:
                         for ms in costs.values()),
                 "provide a duration or None for every case on every worker",
             )
+            estimates.append(costs)
+
+        if group_by_support:
+            grouped = grouped_inventory(grid, work, count, self.workers, base, estimates)
+            if grouped is not work:
+                parts = grid_json(grid, ["matrix", str(count)], grouped)["include"]
+                work = grouped
+        self._inventory = json.dumps(work, separators=(",", ":"))
+        self.revision = work["revision"]
+        self.pending = {p["shard"]: p for p in parts}
+        self.running = {}
+        self.receipts = {}
+        self.arriving = set()
+        self.idle = set()
+        self.ratios = [[] for _ in self.workers]
+        self.costs = []
+        self.eligible = {k: set() for k in self.pending}
+        for slot, costs in enumerate(estimates):
             durations = {}
             for k, part in self.pending.items():
                 if all(costs[c] is not None for c in part["cases"]):
@@ -109,6 +165,22 @@ class Schedule:
                 self.arriving.add(slot)
         for k, slots in self.eligible.items():
             require(slots, f"no worker can run all cases in shard {k}")
+
+    @property
+    def work(self):
+        """Return a copy of the inventory for shard and verify."""
+        return json.loads(self._inventory)
+
+    def run(self):
+        """Run this schedule once. Every adapter must use self.work for shard."""
+        with self._lock:
+            require(
+                not (self._used or self.idle or self.running or self.receipts)
+                and self.arriving == {i for i, costs in enumerate(self.costs) if costs},
+                "schedule already used",
+            )
+            self._used = True
+        return _run(self)
 
     def duration(self, slot, shard):
         # Give recent observations more weight than the starting estimate.
@@ -216,7 +288,12 @@ class Schedule:
 
 def dispatch(grid, work, count, workers):
     """Run each shard once. Raise on any uncertain launch, result, or cleanup."""
-    schedule = Schedule(grid, work, count, workers)
+    return Schedule(grid, work, count, workers).run()
+
+
+def _run(schedule):
+    grid, work = schedule.grid, schedule.work
+    count, workers = schedule.count, schedule.workers
     started = time.monotonic_ns()
     inboxes = [Queue() for _ in workers]
     updates = Queue()

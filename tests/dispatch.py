@@ -150,6 +150,104 @@ class Dispatch(unittest.TestCase):
         result = dispatch(GRID, self.work, count, [split(w.case_ms) for w in workers])
         self.assertEqual(len(result["receipts"]), count)
 
+    def test_group_by_support_with_more_tests_than_shards(self):
+        work = dict(self.work, cases=[{"id": f"t{k:02}", "ms": 70} for k in range(96)])
+        before = json.loads(json.dumps(work))
+        assigned = [[], []]
+
+        def worker(i):
+            costs = {
+                case["id"]: None if k // 8 % 3 == i else 70
+                for k, case in enumerate(work["cases"])
+            }
+
+            def execute(k):
+                for name in self.parts[k]["cases"]:
+                    self.assertIsNotNone(costs[name])
+                    assigned[i].append(name)
+                return self.report(k)
+
+            return Worker(lambda serve: serve(execute), case_ms=costs)
+
+        workers = [worker(0), worker(1)]
+        with self.assertRaisesRegex(ValueError, "no worker"):
+            dispatch(GRID, work, 8, workers)
+        self.assertEqual(assigned, [[], []])
+        plan = Schedule(GRID, work, 8, workers, group_by_support=True)
+        native = grid_json(GRID, ["matrix", "8"], plan.work)["include"]
+        self.parts = {p["shard"]: p for p in native}
+        self.assertEqual(len(self.parts), 8)
+        for part in native:
+            self.assertEqual(len({int(k[1:]) // 8 % 3 for k in part["cases"]}), 1)
+        result = plan.run()
+        self.assertEqual(work, before)
+        self.assertEqual(result["work"]["context"], work["context"])
+        self.assertEqual(result["work"]["revision"], work["revision"])
+        self.assertCountEqual(assigned[0] + assigned[1], [c["id"] for c in work["cases"]])
+        self.assertEqual(result["receipts"], [self.report(i) for i in sorted(self.parts)])
+        with self.assertRaisesRegex(ValueError, "used"):
+            plan.run()
+        self.assertEqual(sum(map(len, assigned)), 96)
+
+    def test_fewer_positions_than_support_sets(self):
+        work = dict(self.work, cases=[
+            {"id": "left", "ms": 1}, {"id": "right", "ms": 1}, {"id": "both", "ms": 10},
+        ])
+        workers = [
+            Worker(None, case_ms={"left": 20, "right": None, "both": 10}),
+            Worker(None, case_ms={"left": None, "right": 30, "both": 100}),
+        ]
+        plan = Schedule(GRID, work, 2, workers, group_by_support=True)
+        self.assertEqual(len(plan.pending), 2)
+        self.assertTrue(all(plan.eligible.values()))
+        self.assertNotIn("workers", work)
+        for k, part in plan.pending.items():
+            self.assertNotEqual({"left", "right"} & set(part["cases"]), {"left", "right"})
+            for slot in plan.eligible[k]:
+                expected = sum(workers[slot].case_ms[c] for c in part["cases"])
+                self.assertEqual(plan.costs[slot][k], expected)
+        for original in (plan.work, dict(work, workers=[])):
+            with self.assertRaisesRegex(ValueError, "fixed worker"):
+                Schedule(GRID, original, 2, workers, group_by_support=True)
+
+    def test_more_support_sets_than_live_shards(self):
+        work = dict(self.work, cases=[
+            {"id": f"item-{mask}", "ms": 100} for mask in range(1, 128)
+        ])
+        # All 127 nonempty subsets of seven workers. An eighth supports none.
+        workers = [
+            Worker(None, case_ms={
+                f"item-{mask}": 10 + i if mask & (1 << i) else None for mask in range(1, 128)
+            }) for i in range(8)
+        ]
+        for count in (8, 64):
+            plan = Schedule(GRID, work, count, workers, group_by_support=True)
+            self.assertNotIn(7, plan.arriving)
+            seen = []
+            for k, part in plan.pending.items():
+                common = 127
+                for name in part["cases"]:
+                    common &= int(name.split("-")[1])
+                    seen.append(name)
+                self.assertTrue(common)
+                self.assertEqual(plan.eligible[k], {i for i in range(7) if common & (1 << i)})
+            self.assertCountEqual(seen, [case["id"] for case in work["cases"]])
+
+    def test_grouping_cannot_admit_an_unsupported_test(self):
+        def unexpected(serve):
+            self.fail("unexpected connection")
+
+        rejected = {case["id"]: 1 for case in self.work["cases"]}
+        rejected["case-4"] = None
+        with self.assertRaisesRegex(ValueError, "case-4"):
+            Schedule(GRID, self.work, 8, [Worker(unexpected, case_ms=rejected)],
+                     group_by_support=True)
+        with self.assertRaises(ValueError):
+            Schedule(GRID, self.work, 8, [Worker(unexpected)], group_by_support="no")
+        plan = Schedule(GRID, self.work, 8, [Worker(unexpected)], group_by_support=True)
+        self.assertEqual(plan.work, self.work)
+        self.assertEqual(plan.pending, self.parts)
+
     def test_overdue_worker_keeps_exclusive_work_and_releases_shared_work(self):
         allowed = set(self.parts[1]["cases"])
         limited = Worker(None, case_ms={
@@ -301,6 +399,37 @@ class Dispatch(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no available"):
             dispatch(GRID, self.work, 8, [Worker(decline)])
 
+    def test_inventory_is_fixed_and_only_one_run_can_start(self):
+        attempted = []
+
+        def execute(k):
+            attempted.append(k)
+            with self.assertRaisesRegex(ValueError, "used"):
+                plan.run()
+            return self.report(k)
+
+        workers = [Worker(lambda serve: serve(execute))]
+        plan = Schedule(GRID, self.work, 8, workers, group_by_support=True)
+        self.work["cases"].clear()
+        plan.work["cases"][0]["id"] = "different"
+        self.assertEqual(plan.work, inventory())
+        self.assertEqual(plan.run()["work"], inventory())
+        self.assertCountEqual(attempted, self.parts)
+
+    def test_manually_started_schedule_cannot_open_connections(self):
+        def forbidden(serve):
+            self.fail("unexpected connection")
+
+        plan = Schedule(GRID, self.work, 8, [Worker(forbidden)])
+        plan.arriving.remove(0)
+        plan.idle.add(0)
+        self.assertEqual(len(assign(plan, 0)), 1)
+        # Do not wait for a reply from a slot owned by another driver.
+        with self.assertRaisesRegex(ValueError, "used"), patch(
+            "dispatch._run", side_effect=AssertionError("accepted a partial schedule")
+        ):
+            plan.run()
+
     def test_lost_reply_never_replays_a_launch(self):
         for error in (Unavailable, EOFError, KeyboardInterrupt):
             with self.subTest(error=error):
@@ -310,8 +439,11 @@ class Dispatch(unittest.TestCase):
                     seen.append(k)
                     raise error()
 
+                plan = Schedule(GRID, self.work, 8, [Worker(lambda serve: serve(lose))])
                 with self.assertRaises(error):
-                    dispatch(GRID, self.work, 8, [Worker(lambda serve: serve(lose))])
+                    plan.run()
+                with self.assertRaisesRegex(ValueError, "used"):
+                    plan.run()
                 self.assertEqual(len(seen), 1)
 
     def test_stop_before_handing_out_a_plan_that_raced_a_failure(self):
@@ -508,6 +640,31 @@ class Dispatch(unittest.TestCase):
             self.assertEqual(run(*invoke, "pass", data=json.dumps(work), status=1), "")
             duplicate = '{"cases":[],' + json.dumps(work)[1:]
             self.assertEqual(run(*invoke, driver, data=duplicate, status=1), "")
+
+            completed = [[], []]
+
+            def worker(i):
+                costs = {c["id"]: None if k % 3 == i else 80 for k, c in enumerate(work["cases"])}
+
+                def execute(k):
+                    raw = run(GRID, "shard", "4", str(k), "--", sys.executable, "-ISB",
+                              "-c", driver, data=json.dumps(plan.work))
+                    receipt = json.loads(raw)
+                    for case in receipt["cases"]:
+                        self.assertIsNotNone(costs[case["id"]])
+                        completed[i].append(case["id"])
+                    return receipt
+
+                return Worker(lambda serve: serve(execute), case_ms=costs)
+
+            plan = Schedule(GRID, work, 4, [worker(0), worker(1)], group_by_support=True)
+            grouped = plan.run()
+            self.assertTrue(all(completed))
+            self.assertCountEqual(completed[0] + completed[1], [c["id"] for c in work["cases"]])
+            self.assertEqual(run(GRID, "verify", "4", data=json.dumps(grouped)),
+                             "All 16 cases passed once.")
+            with_original = dict(grouped, work=work)
+            self.assertEqual(run(GRID, "verify", "4", data=json.dumps(with_original), status=2), "")
 
 
 if __name__ == "__main__":
